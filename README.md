@@ -13,7 +13,7 @@ A native Windows launcher that looks and works like macOS Spotlight, with a Wind
 
 ## Using it
 
-Run `Saerch.exe`. It sits in the tray. Press **Alt+Space** to open it.
+Download `Saerch.zip` from the [latest release](https://github.com/Amith-John/Saerch/releases/latest), unzip it anywhere and run `Saerch.exe`. Windows SmartScreen may warn because the app isn't code-signed: choose **More info → Run anyway**, or build it yourself (see Building). It sits in the tray. Press **Alt+Space** to open it.
 
 | Key | Action |
 | --- | --- |
@@ -97,4 +97,6 @@ Everything is stored in `%APPDATA%\Saerch`: `settings.ini`, `learned.tsv` (what 
 
 On Windows, install the compiler once with `winget install BrechtSanders.WinLibs.POSIX.UCRT` and run `.\build.ps1`. On Linux or MSYS2, run `./build.sh`. The output is `build/Saerch.exe`.
 
-The calculator engine and the list of Windows Settings pages are adapted from the "Spotlight Launcher" Windhawk mod by David Ravelo (MIT license).
+## Licence
+
+MIT (see `LICENSE`). The calculator engine and the list of Windows Settings pages are adapted from the "Spotlight Launcher" Windhawk mod by David Ravelo (MIT license).
