@@ -1,0 +1,7 @@
+# Build output (rebuild with .\build.ps1)
+build/
+
+# Private working notes, kept on this PC only
+AI-HANDOFF.md
+HANDOFF.md
+*.zip
