@@ -2,7 +2,6 @@
 
 # Saerch
 
-(Formerly Dash, and earlier Fast Launcher and Glimpse. The project lives in D:\Saerch.)
 
 A native Windows launcher that looks and works like macOS Spotlight, with a Windows 11 Mica finish. It is one small `.exe` (about 1 MB), and it doesn't depend on Windhawk. With [Everything](https://www.voidtools.com/) running it finds any file on your PC instantly.
 
