@@ -154,13 +154,17 @@ struct CurrencyQuery {
 inline bool ParseCurrency(const std::wstring& text, const Rates& rates, CurrencyQuery& q) {
     std::wstring t;
     for (wchar_t c : text) t += towlower(c);
-    // Split symbols from numbers ("$20" -> "$ 20", "20$" -> "20 $").
+    // Split symbols and codes from numbers: "$20" -> "$ 20", "20$" -> "20 $", "1usd" -> "1 usd".
     std::wstring sp;
     for (size_t i = 0; i < t.size(); i++) {
         wchar_t c = t[i];
         bool sym = c == L'$' || c == L'€' || c == L'£' || c == L'₹' || c == L'¥';
-        if (sym) sp += L' ', sp += c, sp += L' ';
-        else sp += c;
+        if (sym) {
+            sp += L' ', sp += c, sp += L' ';
+            continue;
+        }
+        if (i > 0 && iswdigit(t[i - 1]) && iswalpha(c)) sp += L' ';  // number, then a code
+        sp += c;
     }
     std::vector<std::wstring> w;
     std::wstring cur;

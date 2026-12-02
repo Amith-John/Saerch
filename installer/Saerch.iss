@@ -2,7 +2,7 @@
 ; Installs for the current user only (no admin prompt) into %LOCALAPPDATA%\Programs\Saerch.
 
 #define AppName "Saerch"
-#define AppVersion "0.2.0"
+#define AppVersion "0.2.1"
 #define AppExe "Saerch.exe"
 
 [Setup]

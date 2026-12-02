@@ -4567,7 +4567,7 @@ static D2D1_POINT_2F g_setMouse = {-1, -1};  // in DIPs, client coordinates
 static int g_setHot = -1;            // index into g_setHits under the mouse
 static bool g_setDrag = false;       // dragging the tint slider
 static const float kSetW = 900.f, kSetH = 680.f, kSetNavW = 232.f;
-static const wchar_t kVersion[] = L"0.2.0";
+static const wchar_t kVersion[] = L"0.2.1";
 // Update check (About page)
 static int g_updState = 0;  // 0 not checked, 1 checking, 2 up to date, 3 newer available, 4 failed
 static std::wstring g_updVersion, g_updUrl;
