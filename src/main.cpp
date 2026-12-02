@@ -90,7 +90,7 @@ static const float kRadius = 26.f;     // capsule at rest, Tahoe window radius w
 static const float kMargin = 40.f;     // transparent border around the shape for its shadow
 static const float kRowH = 50.f;
 static const float kHeadH = 32.f;      // section header ("Top Hit", "Applications")
-static const float kListMaxH = 560.f;
+static const float kListMaxH = 396.f;  // one section header + 7 rows (6 + 32 + 7 * 50 + 8); the rest scrolls
 static const float kListTop = 6.f;     // padding above the first section
 static const float kIcon = 32.f;
 static const int kMaxResults = 40;
@@ -3106,6 +3106,10 @@ static bool OnKey(WPARAM vk) {
             }
             return true;
         case VK_BACK:
+            if (g_text.empty() && g_category) {  // Backspace on an empty bar leaves the category
+                SetCategory(0);
+                return true;
+            }
             if (g_anchor == g_caret && g_caret > 0) g_anchor = ctrl ? WordLeft(g_caret) : g_caret - 1;
             if (g_anchor != g_caret) {
                 DeleteSelection();
@@ -4892,6 +4896,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ResizeToFit();
                     Invalidate();
                 }
+                return 0;
+            }
+            // ` on an empty bar switches to Files (like Ctrl+3); the file name typed next searches files only.
+            if (wp == L'`' && g_text.empty() && GetKeyState(VK_CONTROL) >= 0) {
+                SetCategory(2);
                 return 0;
             }
             if (wp >= 32 && GetKeyState(VK_CONTROL) >= 0) InsertText(std::wstring(1, (wchar_t)wp));

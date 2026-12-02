@@ -18,6 +18,7 @@ Download `Saerch.zip` from the [latest release](https://github.com/Amith-John/Sa
 | Key | Action |
 | --- | --- |
 | Type | Search apps, files and folders, Windows Settings, commands, maths, conversions, quick answers and the web |
+| ` (empty bar) | Search files only; Backspace goes back to everything |
 | ↑ / ↓, PgUp / PgDn | Move the selection |
 | Ctrl+↑ / Ctrl+↓ | Jump to the previous / next section |
 | Enter | Open the selected result (for an answer, copy it) |
