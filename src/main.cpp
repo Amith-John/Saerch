@@ -78,19 +78,18 @@ enum : UINT {
     WM_APP_SHOW,
     WM_APP_LAUNCH,
     WM_APP_FOLDERCHANGED,
+    WM_APP_SETTINGS,  // "Saerch.exe --settings" while it is already running
 };
 enum { HOTKEY_ID = 1, TIMER_CARET = 1, TIMER_ANIM = 2, TIMER_REINDEX = 3, TIMER_CTRL = 4 };
 enum { TRAY_OPEN = 100, TRAY_STARTUP, TRAY_REINDEX, TRAY_SETTINGS, TRAY_EXIT };
 
 // macOS Tahoe Spotlight proportions (in DIPs, which match macOS points): a 52-pt capsule search
 // field that grows into a 26-pt-radius panel when results appear.
-static const float kWidth = 680.f;     // the visible shape
 static const float kInputH = 52.f;
 static const float kRadius = 26.f;     // capsule at rest, Tahoe window radius when expanded
 static const float kMargin = 40.f;     // transparent border around the shape for its shadow
 static const float kRowH = 50.f;
 static const float kHeadH = 32.f;      // section header ("Top Hit", "Applications")
-static const float kListMaxH = 396.f;  // one section header + 7 rows (6 + 32 + 7 * 50 + 8); the rest scrolls
 static const float kListTop = 6.f;     // padding above the first section
 static const float kIcon = 32.f;
 static const int kMaxResults = 40;
@@ -253,8 +252,40 @@ struct Config {
     bool files = true;          // file and folder search
     bool everything = true;     // use Everything (voidtools) for files when it is running
     std::vector<std::wstring> extraFolders;  // indexed in addition to the user folders
+    // Appearance
+    int accent = 0;             // 0 = Windows accent colour, 1.. = kAccents
+    int rows = 7;               // result rows visible before the list scrolls
+    int width = 1;              // 0 compact, 1 standard, 2 wide (kWidths)
+    int position = 0;           // 0 upper third, 1 centre of the screen
+    bool chips = true;          // category buttons at the right end of the bar
+    bool alwaysPaths = false;   // show file paths without holding Alt
+    // Behaviour
+    int monitor = 0;            // 0 the monitor with the mouse, 1 the primary monitor
+    bool keepQuery = false;     // reopen with the last search
+    bool learn = true;          // rank what you pick higher next time
+    // Result types
+    bool calc = true, clock = true, settingsPages = true, commands = true, webRow = true;
+    // Everything
+    int evScope = 0;            // 0 whole PC, 1 only the folders above
+    bool evHideSystem = true;   // leave out Windows, Program Files, AppData and the Recycle Bin
 };
+
+struct AccentDef {
+    const wchar_t* name;
+    float r, g, b;
+};
+static const AccentDef kAccents[] = {
+    {L"Windows", 0, 0, 0},           {L"Blue", 0.00f, 0.47f, 0.84f},  {L"Indigo", 0.36f, 0.33f, 0.90f},
+    {L"Purple", 0.62f, 0.30f, 0.87f}, {L"Pink", 0.88f, 0.26f, 0.52f},  {L"Red", 0.86f, 0.24f, 0.24f},
+    {L"Orange", 0.93f, 0.45f, 0.12f}, {L"Green", 0.13f, 0.62f, 0.38f}, {L"Graphite", 0.40f, 0.42f, 0.46f},
+};
+static const float kWidths[] = {600.f, 680.f, 780.f};
 static Config g_cfg;
+static const float kRowH_ = 50.f, kHeadH_ = 32.f;
+// The visible shape's width, and the list height before it scrolls: one section header plus
+// g_cfg.rows rows (default 7), with the list's top and bottom padding.
+static float BarW() { return kWidths[std::clamp(g_cfg.width, 0, 2)]; }
+static float ListMaxH() { return 6.f + kHeadH_ + g_cfg.rows * kRowH_ + 8.f; }
 static std::wstring g_iniPath;
 
 struct Engine {
@@ -324,7 +355,28 @@ static void LoadConfig() {
             "FileSearch=1\r\n"
             "Folders=\r\n"
             "; Use Everything (voidtools) for file results when it is running\r\n"
-            "UseEverything=1\r\n";
+            "UseEverything=1\r\n"
+            "; Everything searches the whole PC or only the folders above (PC or Folders)\r\n"
+            "EverythingScope=PC\r\n"
+            "EverythingHideSystem=1\r\n"
+            "; Windows, Blue, Indigo, Purple, Pink, Red, Orange, Green or Graphite\r\n"
+            "Accent=Windows\r\n"
+            "; Compact, Standard or Wide; Upper or Centre; rows shown before the list scrolls (3-14)\r\n"
+            "Width=Standard\r\n"
+            "Position=Upper\r\n"
+            "Rows=7\r\n"
+            "; Mouse (the screen with the mouse) or Primary\r\n"
+            "Monitor=Mouse\r\n"
+            "CategoryButtons=1\r\n"
+            "AlwaysShowPaths=0\r\n"
+            "RememberSearch=0\r\n"
+            "Learn=1\r\n"
+            "; Result types (1 = shown)\r\n"
+            "Calculator=1\r\n"
+            "WorldClock=1\r\n"
+            "SettingsPages=1\r\n"
+            "Commands=1\r\n"
+            "WebRow=1\r\n";
         HANDLE f = CreateFileW(g_iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
             DWORD w;
@@ -361,6 +413,30 @@ static void LoadConfig() {
     }
     int op = _wtoi(IniGet(L"Opacity", L"62").c_str());
     c.opacity = std::clamp(op, 40, 100) / 100.f;
+    auto flag = [](const wchar_t* key, bool def) { return IniGet(key, def ? L"1" : L"0") != L"0"; };
+    {
+        std::wstring a = Fold(IniGet(L"Accent", L"Windows"));
+        for (int i = 0; i < (int)ARRAYSIZE(kAccents); i++)
+            if (Fold(kAccents[i].name) == a) c.accent = i;
+    }
+    c.rows = std::clamp(_wtoi(IniGet(L"Rows", L"7").c_str()), 3, 14);
+    {
+        std::wstring w = Fold(IniGet(L"Width", L"Standard"));
+        c.width = w == L"compact" ? 0 : w == L"wide" ? 2 : 1;
+    }
+    c.position = Fold(IniGet(L"Position", L"Upper")) == L"centre" || Fold(IniGet(L"Position", L"Upper")) == L"center" ? 1 : 0;
+    c.chips = flag(L"CategoryButtons", true);
+    c.alwaysPaths = flag(L"AlwaysShowPaths", false);
+    c.monitor = Fold(IniGet(L"Monitor", L"Mouse")) == L"primary" ? 1 : 0;
+    c.keepQuery = flag(L"RememberSearch", false);
+    c.learn = flag(L"Learn", true);
+    c.calc = flag(L"Calculator", true);
+    c.clock = flag(L"WorldClock", true);
+    c.settingsPages = flag(L"SettingsPages", true);
+    c.commands = flag(L"Commands", true);
+    c.webRow = flag(L"WebRow", true);
+    c.evScope = Fold(IniGet(L"EverythingScope", L"PC")) == L"folders" ? 1 : 0;
+    c.evHideSystem = flag(L"EverythingHideSystem", true);
     g_cfg = c;
 }
 
@@ -590,7 +666,7 @@ static void SaveLearn() {
 
 static void RecordLearn(const std::wstring& query, const std::wstring& key) {
     std::wstring q = Fold(Trim(query));
-    if (key.empty()) return;
+    if (key.empty() || !g_cfg.learn) return;
     if (!q.empty()) {
         // The typed prefixes also count, so "c", "ch" and "chr" all learn Chrome.
         for (size_t len = 1; len <= q.size() && len <= 12; len++) g_learn[q.substr(0, len)][key] += 1;
@@ -599,7 +675,16 @@ static void RecordLearn(const std::wstring& query, const std::wstring& key) {
     g_learnDirty = true;
 }
 
+// Settings > Reset learning: forget every pick.
+static void ResetLearn() {
+    g_learn.clear();
+    g_usage.clear();
+    g_learnDirty = true;
+    SaveLearn();
+}
+
 static int LearnBonus(const std::wstring& q, const std::wstring& key) {
+    if (!g_cfg.learn) return 0;
     int bonus = 0;
     auto it = g_learn.find(q);
     if (it != g_learn.end()) {
@@ -758,7 +843,7 @@ enum { TIMER_PREVIEW = 8 };
 // With the preview open the panel widens: results take a narrower left column, the preview the rest.
 static const float kPvW = 600.f, kPvH = 620.f;
 static const float kListSplitW = 420.f;
-static float ListW() { return g_pvOpen ? kListSplitW : kWidth; }
+static float ListW() { return g_pvOpen ? kListSplitW : BarW(); }
 static float ShapeW() { return ListW() + (g_pvOpen ? kPvW : 0.f); }
 static void PvSchedule();
 static void PvOpen();
@@ -798,20 +883,46 @@ static Result FileResult(const std::wstring& name, const std::wstring& path, boo
 // Adds file and folder results for `f` (name words + filters) to `out`.
 static void CollectFiles(const Files::Filter& f, const std::wstring& learnQuery, std::vector<Result>& out) {
     std::vector<std::wstring> words = SplitSpaces(f.name);
-    const size_t want = f.any ? 40 : 24;
+    const size_t want = g_category == 2 ? 60 : f.any ? 40 : 24;
     // Everything, when it is running, answers asynchronously; its last reply is used meanwhile.
+    // It returns the newest few hundred matches; they are scored here like the built-in index.
     if (g_cfg.everything && Files::EverythingWindow()) {
-        std::wstring search = Files::EverythingSearch(f);
-        if (search != g_evAsked) AskEverything(search, words.empty());
-        if (g_evFor == search)
-            for (auto& it : g_evItems) {
-                if (out.size() >= want) break;
-                std::wstring path = it.path + L"\\" + it.name;
-                Result r = FileResult(it.name, path, it.isDir);
+        std::vector<std::wstring> scope;
+        if (g_cfg.evScope == 1) {
+            scope = Files::DefaultRoots();
+            for (auto& x : g_cfg.extraFolders) scope.push_back(x);
+        }
+        std::wstring search = Files::EverythingSearch(f, g_cfg.evHideSystem, scope);
+        if (search != g_evAsked) AskEverything(search, true);
+        if (g_evFor != search) return;
+        struct EvHit {
+            int score;
+            const Files::EvItem* it;
+        };
+        std::vector<EvHit> hits;
+        for (auto& it : g_evItems) {
+            std::wstring low = Fold(it.name);
+            int s = words.empty() ? 500 : Files::ScoreName(low, words);
+            if (!words.empty() && !s) s = 300;  // matched by Everything's own rules (diacritics, paths...)
+            hits.push_back({s, &it});
+        }
+        size_t n = std::min(hits.size(), want);
+        // Best score first; the list is already newest first, so stable_sort keeps that for ties.
+        std::stable_sort(hits.begin(), hits.end(), [](const EvHit& a, const EvHit& b) { return a.score > b.score; });
+        for (size_t i = 0; i < n; i++) {
+            const Files::EvItem& it = *hits[i].it;
+            std::wstring path = it.path + L"\\" + it.name;
+            Result r = FileResult(it.name, path, it.isDir);
+            r.score = hits[i].score + LearnBonus(learnQuery, r.key);
+            if (!words.empty()) {
                 std::wstring low = Fold(it.name);
-                r.score = (words.empty() ? 500 : std::max(1, Files::ScoreName(low, words))) + LearnBonus(learnQuery, r.key);
-                out.push_back(std::move(r));
+                for (auto& w : words) {
+                    size_t at = low.find(w);
+                    for (size_t k = 0; at != std::wstring::npos && k < w.size(); k++) r.hl.push_back((int)(at + k));
+                }
             }
+            out.push_back(std::move(r));
+        }
         return;
     }
     auto ix = g_fileIndex;
@@ -1029,8 +1140,9 @@ static void CollectResults() {
     std::vector<std::wstring> tokens = SplitSpaces(q);
 
     // Calculator and unit conversion
-    Calc::Result cr = Calc::Evaluate(raw, Calc::SystemLocale(), g_calcCtx);
-    bool calcOk = cr.status == Calc::Status::Ok;
+    Calc::Result cr;
+    if (g_cfg.calc) cr = Calc::Evaluate(raw, Calc::SystemLocale(), g_calcCtx);
+    bool calcOk = g_cfg.calc && cr.status == Calc::Status::Ok;
 
     std::vector<Result> rs;
     for (int i = 0; i < (int)g_apps.size(); i++) {
@@ -1052,6 +1164,7 @@ static void CollectResults() {
         rs.push_back(std::move(r));
     }
     for (auto& p : g_pages) {
+        if (p.command ? !g_cfg.commands : !g_cfg.settingsPages) continue;
         Match m = MatchText(q, tokens, p.title.folded, p.title.starts, p.title.acronym);
         int score = m.score;
         if (!score && q.size() >= 3) {
@@ -1117,7 +1230,7 @@ static void CollectResults() {
         g_results.push_back(r);
     }
     // Currency: "100 usd to inr", "$20 in euros", "50 gbp" (to the local currency).
-    if (!calcOk && g_cfg.onlineAnswers) {
+    if (!calcOk && g_cfg.calc && g_cfg.onlineAnswers) {
         Answers::CurrencyQuery cq;
         if (!g_rates.perUsd.empty() && Answers::ParseCurrency(raw, g_rates, cq)) {
             if (cq.to.empty()) {
@@ -1160,7 +1273,7 @@ static void CollectResults() {
         }
     }
     // World clock and date maths: "time in tokyo", "10am pst to ist", "days until christmas"
-    if (!calcOk) {
+    if (!calcOk && g_cfg.clock) {
         When::Answer wa;
         if (When::Evaluate(raw, wa)) {
             Result r;
@@ -1205,10 +1318,11 @@ static void CollectResults() {
         g_results.push_back(r);
     }
     for (auto& r : rs) g_results.push_back(std::move(r));
-    if (g_cfg.files && q.size() >= 2) CollectFiles(ff, q, g_results);
+    // One letter is too vague for files, except when the Files category asks for files only.
+    if (g_cfg.files && (q.size() >= 2 || g_category == 2)) CollectFiles(ff, q, g_results);
     CollectActions(raw, g_results);  // timer, reminder, note, email
-    // The web search row is always there as a fallback.
-    {
+    // The web search row is the fallback (unless turned off in Settings).
+    if (g_cfg.webRow) {
         Result r;
         r.kind = Kind::Web;
         r.glyph = 0xE721;
@@ -1369,6 +1483,35 @@ struct Palette {
 static Palette g_pal;
 
 static void BuildWallBrush();
+static void SetThemeChanged();  // the Settings window follows the theme (defined with it)
+
+// Menus (the tray menu) and common dialogs follow the app's theme through uxtheme's
+// SetPreferredAppMode (ordinal 135, Windows 10 1903+); without it they are always light.
+static void ApplyAppMode(bool dark) {
+    typedef int(WINAPI * SetPreferredAppMode_t)(int);
+    typedef void(WINAPI * FlushMenuThemes_t)();
+    static HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    static auto setMode = (SetPreferredAppMode_t)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    static auto flush = (FlushMenuThemes_t)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    if (setMode) setMode(dark ? 2 /*ForceDark*/ : 3 /*ForceLight*/);
+    if (flush) flush();
+}
+
+// Windows' own accent colour (the one Settings > Personalization > Colours shows).
+static bool SystemAccent(float& r, float& g, float& b) {
+    DWORD v = 0, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", RRF_RT_REG_DWORD, nullptr,
+                     &v, &sz) == ERROR_SUCCESS) {  // 0xAABBGGRR
+        r = (v & 0xFF) / 255.f, g = ((v >> 8) & 0xFF) / 255.f, b = ((v >> 16) & 0xFF) / 255.f;
+        return true;
+    }
+    DWORD col = 0;
+    BOOL opaque = FALSE;
+    if (FAILED(DwmGetColorizationColor(&col, &opaque))) return false;
+    r = ((col >> 16) & 0xFF) / 255.f, g = ((col >> 8) & 0xFF) / 255.f, b = (col & 0xFF) / 255.f;
+    return true;
+}
 
 static void LoadPalette() {
     bool wasDark = g_dark;
@@ -1380,21 +1523,24 @@ static void LoadPalette() {
     } else {
         g_dark = g_cfg.theme == ThemePref::Dark;
     }
-    DWORD col = 0;
-    BOOL opaque = FALSE;
-    if (SUCCEEDED(DwmGetColorizationColor(&col, &opaque))) {
-        float r = ((col >> 16) & 0xFF) / 255.f, g = ((col >> 8) & 0xFF) / 255.f, b = (col & 0xFF) / 255.f;
+    float r = 0.0f, g = 0.47f, b = 0.84f;
+    int acc = std::clamp(g_cfg.accent, 0, (int)ARRAYSIZE(kAccents) - 1);
+    if (acc > 0) {
+        r = kAccents[acc].r, g = kAccents[acc].g, b = kAccents[acc].b;
+    } else if (SystemAccent(r, g, b)) {
         // Very light or very dark accents don't work as a selection fill; nudge them.
         float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
         if (lum > 0.6f) r *= 0.7f, g *= 0.7f, b *= 0.7f;
         if (lum < 0.08f) r = 0.0f, g = 0.47f, b = 0.84f;
-        g_accent = D2D1::ColorF(r, g, b);
     }
+    g_accent = D2D1::ColorF(r, g, b);
     // Mica's published recipe: the wallpaper with its luminosity set to the tint colour, then
-    // the tint on top (dark #202020 at 80%, light #F3F3F3 at 50%).
+    // the tint on top (dark #202020 at 80%, light #F3F3F3 at 50%). The Opacity setting (62 by
+    // default) scales the tint: lower shows more of the wallpaper, 100 is nearly solid.
+    float k = g_cfg.opacity / 0.62f;
     if (g_dark) {
         g_pal.base = D2D1::ColorF(0.125f, 0.125f, 0.125f, 1);
-        g_pal.tint = D2D1::ColorF(0.125f, 0.125f, 0.125f, 0.80f);
+        g_pal.tint = D2D1::ColorF(0.125f, 0.125f, 0.125f, std::clamp(0.80f * k, 0.45f, 1.f));
         g_pal.text = D2D1::ColorF(1, 1, 1, 0.95f);
         g_pal.sub = D2D1::ColorF(1, 1, 1, 0.60f);
         g_pal.faint = D2D1::ColorF(1, 1, 1, 0.40f);
@@ -1405,7 +1551,7 @@ static void LoadPalette() {
         g_pal.edge = D2D1::ColorF(1, 1, 1, 0.10f);
     } else {
         g_pal.base = D2D1::ColorF(0.953f, 0.953f, 0.953f, 1);
-        g_pal.tint = D2D1::ColorF(0.953f, 0.953f, 0.953f, 0.50f);
+        g_pal.tint = D2D1::ColorF(0.953f, 0.953f, 0.953f, std::clamp(0.50f * k, 0.30f, 1.f));
         g_pal.text = D2D1::ColorF(0, 0, 0, 0.9f);
         g_pal.sub = D2D1::ColorF(0, 0, 0, 0.55f);
         g_pal.faint = D2D1::ColorF(0, 0, 0, 0.40f);
@@ -1418,6 +1564,12 @@ static void LoadPalette() {
     g_pal.selText = D2D1::ColorF(1, 1, 1, 1);
     g_pal.selSub = D2D1::ColorF(1, 1, 1, 0.78f);
     if (wasDark != g_dark) BuildWallBrush();
+    static int appMode = -1;
+    if (appMode != (int)g_dark) {
+        appMode = (int)g_dark;
+        ApplyAppMode(g_dark);
+    }
+    SetThemeChanged();
 }
 
 static DWORD WinBuild() {
@@ -1810,7 +1962,7 @@ static float ActPanelH() { return kActFieldH + 1 + 6 + ActRows() * kActRowH + 6;
 
 // Heights of the visible shape, in DIPs. Everything below is in shape coordinates (0,0 = the
 // shape's top-left); the window adds kMargin on every side for the shadow.
-static float ListH() { return g_results.empty() ? 0.f : std::min(g_contentH, kListMaxH); }
+static float ListH() { return g_results.empty() ? 0.f : std::min(g_contentH, ListMaxH()); }
 static float ShapeH() {
     float h = g_results.empty() ? kInputH : kInputH + 1 + ListH();
     if (g_actOpen) h = std::max(h, kInputH + 1 + kPad + ActPanelH() + kPad);
@@ -2045,10 +2197,10 @@ static void DrawRow(int i, float y, bool selected) {
     }
 
     // Kind label after the title; Alt swaps it for the full path.
-    const std::wstring& tail = (g_altShow && !r.detail.empty()) ? r.detail : r.subtitle;
+    const std::wstring& tail = ((g_altShow || g_cfg.alwaysPaths) && !r.detail.empty()) ? r.detail : r.subtitle;
     float sx = tx + titleW + 10;
     if (!tail.empty() && textRight - sx > 40) {
-        D2D1_COLOR_F c = selected ? g_pal.selSub : (g_altShow && !r.detail.empty() ? g_pal.sub : g_pal.faint);
+        D2D1_COLOR_F c = selected ? g_pal.selSub : ((g_altShow || g_cfg.alwaysPaths) && !r.detail.empty() ? g_pal.sub : g_pal.faint);
         Text(L"— " + tail, g_fmtSub, D2D1::RectF(sx, y + 0.5f, textRight, y + kRowH), c);
     }
 }
@@ -2061,6 +2213,7 @@ static D2D1_ELLIPSE ChipCircle(int c) {  // c = 1..3, left to right
 }
 // Category under a point in client pixels, or 0.
 static int ChipAt(int xPx, int yPx) {
+    if (!g_cfg.chips) return 0;
     float x = xPx / g_scale - kMargin, y = yPx / g_scale - kMargin;
     for (int c = 1; c <= 3; c++) {
         D2D1_ELLIPSE e = ChipCircle(c);
@@ -2273,7 +2426,7 @@ static void Render() {
     wchar_t mag[2] = {0xE721, 0};
     Text(mag, g_fmtMag, D2D1::RectF(16, 0, 48, kInputH), g_pal.sub);
     // Category buttons at the right end of the bar (Tahoe's Apps / Files / Actions).
-    for (int c = 1; c <= 3; c++) {
+    for (int c = 1; c <= 3 && g_cfg.chips; c++) {
         D2D1_ELLIPSE e = ChipCircle(c);
         bool on = g_category == c;
         g_brush->SetColor(on ? g_accent : g_pal.field);
@@ -2283,7 +2436,7 @@ static void Render() {
         Text(g, g_fmtGlyphSm, D2D1::RectF(e.point.x - 14, e.point.y - 14, e.point.x + 14, e.point.y + 14),
              on ? g_pal.selText : g_pal.sub);
     }
-    float ix = 52, iw = ChipCircle(1).point.x - kChipR - 10 - ix;
+    float ix = 52, iw = (g_cfg.chips ? ChipCircle(1).point.x - kChipR - 10 : g_drawW - 20) - ix;
     if (g_category) {  // a token for the active category, before the text
         std::wstring name = kCategoryNames[g_category];
         float w = TextWidth(name, g_fmtHint) + 20;
@@ -2476,7 +2629,8 @@ static void Refresh() {
 
 // Re-runs the search after background data arrives, keeping the same row selected.
 static void RefreshKeep() {
-    if (!g_visible || Trim(g_text).empty()) return;
+    // An empty bar only has results when a category is browsing (Files lists newest files).
+    if (!g_visible || (Trim(g_text).empty() && !g_category)) return;
     std::wstring title = g_results.empty() ? L"" : g_results[g_sel].title;
     Kind kind = g_results.empty() ? Kind::Web : g_results[g_sel].kind;
     float scroll = g_scrollY;
@@ -2525,8 +2679,8 @@ static void ShowLauncher() {
         LoadConfig();
         RegisterHotKey(g_hwnd, HOTKEY_ID, g_cfg.hotMods | MOD_NOREPEAT, g_cfg.hotVk);
     }
-    POINT pt;
-    GetCursorPos(&pt);
+    POINT pt = {0, 0};  // (0,0) is always on the primary monitor
+    if (g_cfg.monitor == 0) GetCursorPos(&pt);
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
@@ -2555,6 +2709,9 @@ static void ShowLauncher() {
     }
     LoadPalette();
 
+    // "Remember last search" brings back the text (selected, so typing replaces it) and category.
+    std::wstring keepText = g_cfg.keepQuery ? g_text : L"";
+    int keepCategory = g_cfg.keepQuery ? g_category : 0;
     g_text.clear();
     g_caret = g_anchor = 0;
     g_results.clear();
@@ -2573,18 +2730,18 @@ static void ShowLauncher() {
     g_altArmed = GetAsyncKeyState(VK_MENU) >= 0;  // opened with Alt+Space: wait for Alt to be released
     g_category = 0;
 
-    // Centred, a little above the upper third, like Spotlight.
+    // Centred, a little above the upper third like Spotlight, or nearer the middle.
     const RECT& wa = mi.rcWork;
-    int sw = (int)std::lround(kWidth * g_scale);
+    int sw = (int)std::lround(BarW() * g_scale);
     int sx = wa.left + (wa.right - wa.left - sw) / 2;
-    int sy = wa.top + (int)((wa.bottom - wa.top) * 0.24);
+    int sy = wa.top + (int)((wa.bottom - wa.top) * (g_cfg.position == 1 ? 0.34 : 0.24));
     int m = (int)std::lround(kMargin * g_scale);
     g_winPos = {sx - m, sy - m};
     g_tgtPos = g_winPos;
-    g_curL = (float)sx, g_curW = kWidth, g_curH = kInputH;
+    g_curL = (float)sx, g_curW = BarW(), g_curH = kInputH;
     g_geoAnim = false;
     g_monRc = mi.rcMonitor;
-    int w = (int)std::lround((kWidth + 2 * kMargin) * g_scale);
+    int w = (int)std::lround((BarW() + 2 * kMargin) * g_scale);
     int h = (int)std::lround((kInputH + 2 * kMargin) * g_scale);
     SetWindowPos(g_hwnd, HWND_TOPMOST, g_winPos.x, g_winPos.y, w, h, SWP_NOACTIVATE);
     ResizeTarget(w, h);
@@ -2600,6 +2757,13 @@ static void ShowLauncher() {
     SetFocus(g_hwnd);
     SetTimer(g_hwnd, TIMER_CARET, GetCaretBlinkTime(), nullptr);
     if (g_cfg.animations) SetTimer(g_hwnd, TIMER_ANIM, 8, nullptr);
+    if (!keepText.empty() || keepCategory) {
+        g_text = keepText;
+        g_category = keepCategory;
+        g_anchor = 0;
+        g_caret = (int)g_text.size();
+        Refresh();
+    }
 
     // Quiet refresh if the index is old (new Store apps don't touch the Start menu folders).
     if (NowSec() - g_lastIndex > 300) StartIndex(g_hwnd);
@@ -3201,15 +3365,39 @@ static void SetStartup(bool on) {
     RegCloseKey(k);
 }
 
+// The tray glyph ("*_") is white on a dark taskbar (icon 2) and dark on a light one (icon 3).
+static bool g_trayLight = false;
+static HICON TrayIcon() {
+    DWORD v = 0, sz = sizeof(v);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz);
+    g_trayLight = v != 0;
+    int cx = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()), cy = GetSystemMetricsForDpi(SM_CYSMICON, GetDpiForSystem());
+    HICON h = (HICON)LoadImageW(g_hinst, MAKEINTRESOURCEW(g_trayLight ? 3 : 2), IMAGE_ICON, cx, cy, 0);
+    if (!h) h = (HICON)LoadImageW(g_hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, cx, cy, 0);
+    return h ? h : LoadIconW(nullptr, IDI_APPLICATION);
+}
+// Called when Windows' theme changes: swaps the tray glyph if the taskbar changed colour.
+static void UpdateTrayIcon() {
+    DWORD v = 0, sz = sizeof(v);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &sz);
+    if ((v != 0) == g_trayLight || !g_nid.hWnd) return;
+    HICON old = g_nid.hIcon;
+    g_nid.hIcon = TrayIcon();
+    g_nid.uFlags = NIF_ICON;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    if (old) DestroyIcon(old);
+}
+
 static void AddTray() {
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_hwnd;
     g_nid.uID = 1;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_APP_TRAY;
-    g_nid.hIcon = (HICON)LoadImageW(g_hinst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
-                                    GetSystemMetrics(SM_CYSMICON), 0);
-    if (!g_nid.hIcon) g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    g_nid.hIcon = TrayIcon();
     swprintf(g_nid.szTip, ARRAYSIZE(g_nid.szTip), L"Saerch (%ls)", g_cfg.hotkeyText.c_str());
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 }
@@ -3260,11 +3448,16 @@ static void StartFileIndex() {
     }).detach();
 }
 
+// Each query gets its own reply id, so a slow reply to an older search is never shown as the
+// answer to the current one.
+static DWORD g_evSeq = 0, g_evAskedId = 0;
 static void AskEverything(const std::wstring& search, bool newestFirst) {
     HWND ev = Files::EverythingWindow();
     if (!ev) return;
     g_evAsked = search;
-    Files::EverythingQuery(ev, g_hwnd, search, 60, newestFirst);
+    g_evSeq = (g_evSeq + 1) & 0xFFFF;
+    g_evAskedId = Files::EV_REPLY_BASE | g_evSeq;
+    Files::EverythingQuery(ev, g_hwnd, search, 300, newestFirst, g_evAskedId);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3347,7 +3540,7 @@ static void CheckAlarms() {
     for (size_t i = 0; i < g_alarms.size();) {
         Alarm& a = g_alarms[i];
         if (a.due <= now + kTickSec / 2) {
-            bool late = now - a.due > 120 * kTickSec;
+            bool late = now > a.due && now - a.due > 120 * kTickSec;  // due can be a moment ahead
             if (a.timer) Notify(a.text.empty() ? L"Timer done" : a.text, L"Your " + SpanWords((a.due - a.start) / kTickSec) + L" timer is done.");
             else Notify(late ? L"Missed reminder" : L"Reminder", a.text);
             g_alarms.erase(g_alarms.begin() + i);
@@ -3808,7 +4001,8 @@ static void PreviewSelected() {
         return;
     }
     if (QuickLook(p)) HideLauncher();
-    else Toast(L"Start QuickLook to preview files");
+    else if (!g_pvOpen) PvOpen();  // no QuickLook app: use the built-in split preview
+    else PvClose();
 }
 
 // Drags a result's file out of the bar (into Explorer, a chat, an editor...).
@@ -4363,18 +4557,32 @@ static bool SetEnsureSurface() {
     return true;
 }
 static IDWriteTextFormat *g_sfTitle = nullptr, *g_sfHead = nullptr, *g_sfLabel = nullptr, *g_sfSub = nullptr,
-                         *g_sfCenter = nullptr, *g_sfIcon = nullptr;
+                         *g_sfCenter = nullptr, *g_sfIcon = nullptr, *g_sfNav = nullptr, *g_sfBig = nullptr,
+                         *g_sfWrap = nullptr;
 static bool g_setRecording = false;  // capturing a new shortcut
 static std::wstring g_setNote;       // one-line message under the shortcut ("In use by another app")
-static float g_setScroll = 0;
-static const float kSetW = 600.f, kSetH = 720.f;
+static float g_setScroll = 0, g_setMaxScroll = 0;
+static int g_setPage = 0;            // 0 General, 1 Appearance, 2 Search, 3 Files, 4 About
+static D2D1_POINT_2F g_setMouse = {-1, -1};  // in DIPs, client coordinates
+static int g_setHot = -1;            // index into g_setHits under the mouse
+static bool g_setDrag = false;       // dragging the tint slider
+static const float kSetW = 900.f, kSetH = 680.f, kSetNavW = 232.f;
+static const wchar_t kVersion[] = L"0.2.0";
+// Update check (About page)
+static int g_updState = 0;  // 0 not checked, 1 checking, 2 up to date, 3 newer available, 4 failed
+static std::wstring g_updVersion, g_updUrl;
+enum : UINT { WM_APP_UPDATE = WM_APP + 45 };
 
-enum SetId { S_NONE, S_HOTKEY, S_STARTUP, S_THEME, S_BLUR, S_ANIM, S_ENGINE, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
-             S_EVERYTHING, S_ONLINE, S_RESCAN, S_NOTES, S_DATA };
+enum SetId { S_NONE, S_NAV, S_HOTKEY, S_STARTUP, S_KEEP, S_MONITOR, S_THEME, S_ACCENT, S_BLUR, S_OPACITY, S_ANIM,
+             S_WIDTH, S_ROWS_DOWN, S_ROWS_UP, S_POSITION, S_CHIPS, S_PATHS, S_ENGINE, S_CALC, S_CLOCK, S_SETPAGES,
+             S_COMMANDS, S_WEBROW, S_ONLINE, S_LEARN, S_LEARN_RESET, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
+             S_EVERYTHING, S_EV_GET, S_EV_SCOPE, S_EV_HIDE, S_RESCAN, S_NOTES, S_DATA, S_UPDATE, S_UPDATE_GET,
+             S_GITHUB, S_RESET_ALL };
 struct SetHit {
     D2D1_RECT_F r;
     SetId id;
     int value;
+    bool scrolls;  // inside the scrolling page (rect is in page coordinates)
 };
 static std::vector<SetHit> g_setHits;
 
@@ -4383,6 +4591,76 @@ static void SetIni(const wchar_t* key, const std::wstring& value) {
     LoadConfig();
     IniChanged();  // remember the new timestamp so the bar doesn't reload again
     LoadPalette();
+}
+
+// The theme changed (from Settings or Windows): the Settings window's title bar and Mica follow.
+static void SetThemeChanged() {
+    if (!g_setHwnd) return;
+    BOOL dark = g_dark;
+    DwmSetWindowAttribute(g_setHwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+    InvalidateRect(g_setHwnd, nullptr, FALSE);
+}
+
+// Everything: where it is installed (empty when it isn't).
+static std::wstring EverythingExe() {
+    for (const wchar_t* base : {L"%ProgramFiles%\\Everything\\Everything.exe", L"%ProgramFiles(x86)%\\Everything\\Everything.exe",
+                                L"%LOCALAPPDATA%\\Programs\\Everything\\Everything.exe"}) {
+        wchar_t p[MAX_PATH];
+        ExpandEnvironmentStringsW(base, p, MAX_PATH);
+        if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) return p;
+    }
+    return L"";
+}
+
+// Starts Everything if it is installed; otherwise installs it with winget (or opens its website).
+static void GetEverything() {
+    std::wstring exe = EverythingExe();
+    if (!exe.empty()) {
+        ShellExecuteW(nullptr, L"open", exe.c_str(), L"-startup", nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    wchar_t winget[MAX_PATH];
+    ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe", winget, MAX_PATH);
+    if (GetFileAttributesW(winget) != INVALID_FILE_ATTRIBUTES)
+        ShellExecuteW(nullptr, L"open", winget,
+                      L"install -e --id voidtools.Everything --accept-package-agreements --accept-source-agreements",
+                      nullptr, SW_SHOWNORMAL);
+    else
+        ShellExecuteW(nullptr, L"open", L"https://www.voidtools.com/downloads/", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// Compares "0.2.0" style versions: >0 when a is newer.
+static int CompareVersions(const std::wstring& a, const std::wstring& b) {
+    int x[3] = {}, y[3] = {};
+    swscanf(a.c_str(), L"%d.%d.%d", &x[0], &x[1], &x[2]);
+    swscanf(b.c_str(), L"%d.%d.%d", &y[0], &y[1], &y[2]);
+    for (int i = 0; i < 3; i++)
+        if (x[i] != y[i]) return x[i] - y[i];
+    return 0;
+}
+
+static void CheckForUpdates() {
+    if (g_updState == 1) return;
+    g_updState = 1;
+    std::thread([] {
+        std::string body;
+        auto* res = new std::pair<std::wstring, std::wstring>();
+        if (Net::HttpGet(L"https://api.github.com/repos/Amith-John/Saerch/releases/latest", body, 8000)) {
+            auto field = [&](const char* name) {
+                std::string key = std::string("\"") + name + "\"";
+                size_t at = body.find(key);
+                if (at == std::string::npos) return std::string();
+                size_t q1 = body.find('"', body.find(':', at) + 1);
+                size_t q2 = q1 == std::string::npos ? q1 : body.find('"', q1 + 1);
+                return q2 == std::string::npos ? std::string() : body.substr(q1 + 1, q2 - q1 - 1);
+            };
+            std::string tag = field("tag_name");
+            if (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) tag.erase(0, 1);
+            res->first = Net::Utf8ToWide(tag);
+            res->second = Net::Utf8ToWide(field("html_url"));
+        }
+        if (!PostMessageW(g_hwnd, WM_APP_UPDATE, 0, (LPARAM)res)) delete res;
+    }).detach();
 }
 
 static void SetMakeFormats() {
@@ -4405,6 +4683,11 @@ static void SetMakeFormats() {
     make(L"Segoe UI Variable Text", 12.f, DWRITE_FONT_WEIGHT_NORMAL, &g_sfSub);
     make(L"Segoe UI Variable Text", 13.f, DWRITE_FONT_WEIGHT_NORMAL, &g_sfCenter, DWRITE_TEXT_ALIGNMENT_CENTER);
     make(g_iconFont, 16.f, DWRITE_FONT_WEIGHT_NORMAL, &g_sfIcon, DWRITE_TEXT_ALIGNMENT_CENTER);
+    make(L"Segoe UI Variable Text", 14.f, DWRITE_FONT_WEIGHT_NORMAL, &g_sfNav);
+    make(L"Segoe UI Variable Display", 20.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &g_sfBig);
+    make(L"Segoe UI Variable Text", 13.f, DWRITE_FONT_WEIGHT_NORMAL, &g_sfWrap);
+    g_sfWrap->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    g_sfWrap->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 }
 
 static void SFill(const D2D1_RECT_F& r, D2D1_COLOR_F c, float rad = 0) {
@@ -4422,6 +4705,39 @@ static void SText(const std::wstring& s, IDWriteTextFormat* f, const D2D1_RECT_F
 }
 static float SWidth(const std::wstring& s, IDWriteTextFormat* f) { return TextWidth(s, f); }
 
+// The app's logo (the "G3" mark): a blue rounded tile, a white asterisk and a cyan cursor.
+static void DrawLogo(float x, float y, float size) {
+    ID2D1GradientStopCollection* stops = nullptr;
+    D2D1_GRADIENT_STOP gs[] = {{0.f, D2D1::ColorF(0.05f, 0.16f, 0.42f)}, {1.f, D2D1::ColorF(0.16f, 0.52f, 1.0f)}};
+    g_setRt->CreateGradientStopCollection(gs, 2, &stops);
+    ID2D1LinearGradientBrush* grad = nullptr;
+    if (stops)
+        g_setRt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y + size), D2D1::Point2F(x + size, y)),
+                                           stops, &grad);
+    float rad = size * 0.23f;
+    D2D1_ROUNDED_RECT tile = D2D1::RoundedRect(D2D1::RectF(x, y, x + size, y + size), rad, rad);
+    if (grad) g_setRt->FillRoundedRectangle(tile, grad);
+    g_setBrush->SetColor(D2D1::ColorF(1, 1, 1, 0.22f));
+    g_setRt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + 0.5f, y + 0.5f, x + size - 0.5f, y + size - 0.5f), rad, rad), g_setBrush, 1.f);
+    ID2D1StrokeStyle* round = nullptr;
+    D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND);
+    ID2D1Factory* fac = nullptr;
+    g_setRt->GetFactory(&fac);
+    if (fac) fac->CreateStrokeStyle(sp, nullptr, 0, &round), fac->Release();
+    float cx = x + size * 0.44f, cy = y + size * 0.43f, arm = size * 0.25f, w = size * 0.115f;
+    g_setBrush->SetColor(D2D1::ColorF(1, 1, 1));
+    for (int i = 0; i < 3; i++) {
+        float a = (90.f + i * 60.f) * 3.14159265f / 180.f;
+        float dx = cosf(a) * arm, dy = sinf(a) * arm;
+        g_setRt->DrawLine(D2D1::Point2F(cx - dx, cy - dy), D2D1::Point2F(cx + dx, cy + dy), g_setBrush, w, round);
+    }
+    float ux = x + size * 0.62f, uy = y + size * 0.73f;
+    SFill(D2D1::RectF(ux, uy, ux + size * 0.22f, uy + size * 0.085f), D2D1::ColorF(0.24f, 0.84f, 1.f), size * 0.04f);
+    SafeRelease(round);
+    SafeRelease(grad);
+    SafeRelease(stops);
+}
+
 static void SetPaint() {
     if (!g_setHwnd || !SetEnsureSurface()) return;
     // Borrow the bar's device context for this window's surface, then hand it back.
@@ -4434,55 +4750,109 @@ static void SetPaint() {
     g_setBrush = g_brush;
     SetMakeFormats();
     g_setHits.clear();
+    RECT crc;
+    GetClientRect(g_setHwnd, &crc);
+    const float viewW = crc.right * 96.f / dpi, viewH = crc.bottom * 96.f / dpi;
     const D2D1_COLOR_F text = g_pal.text, sub = g_pal.sub;
     const D2D1_COLOR_F card = g_dark ? D2D1::ColorF(1, 1, 1, 0.05f) : D2D1::ColorF(1, 1, 1, 0.70f);
+    const D2D1_COLOR_F cardHot = g_dark ? D2D1::ColorF(1, 1, 1, 0.08f) : D2D1::ColorF(1, 1, 1, 0.85f);
     const D2D1_COLOR_F edge = g_dark ? D2D1::ColorF(0, 0, 0, 0.25f) : D2D1::ColorF(0, 0, 0, 0.06f);
     const D2D1_COLOR_F ctrl = g_dark ? D2D1::ColorF(1, 1, 1, 0.07f) : D2D1::ColorF(1, 1, 1, 0.9f);
+    const D2D1_COLOR_F ctrlHot = g_dark ? D2D1::ColorF(1, 1, 1, 0.12f) : D2D1::ColorF(0.97f, 0.97f, 0.97f, 1.f);
+    const D2D1_COLOR_F navHot = g_dark ? D2D1::ColorF(1, 1, 1, 0.06f) : D2D1::ColorF(0, 0, 0, 0.04f);
+    const D2D1_COLOR_F navSel = g_dark ? D2D1::ColorF(1, 1, 1, 0.09f) : D2D1::ColorF(0, 0, 0, 0.06f);
+    // Is the mouse over `r` (page coordinates when `scrolls`)?
+    auto hot = [&](const D2D1_RECT_F& r, bool scrolls) {
+        float mx = g_setMouse.x, my = g_setMouse.y + (scrolls ? g_setScroll : 0);
+        return mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom;
+    };
+    auto hit = [&](const D2D1_RECT_F& r, SetId id, int value, bool scrolls = true) {
+        g_setHits.push_back({r, id, value, scrolls});
+    };
 
     g_setRt->BeginDraw();
     g_setRt->Clear(D2D1::ColorF(0, 0, 0, 0));  // Mica shows through
+
+    // ---- Navigation (left) ----
+    {
+        DrawLogo(24, 22, 36);
+        SText(L"Saerch", g_sfBig, D2D1::RectF(70, 20, kSetNavW, 46), text);
+        SText(std::wstring(L"Version ") + kVersion, g_sfSub, D2D1::RectF(71, 42, kSetNavW, 60), sub);
+        struct Nav { wchar_t icon; const wchar_t* name; };
+        static const Nav navs[] = {{0xE713, L"General"}, {0xE790, L"Appearance"}, {0xE721, L"Search"},
+                                   {0xE8B7, L"Files"}, {0xE946, L"About"}};
+        float ny = 84;
+        for (int i = 0; i < (int)ARRAYSIZE(navs); i++) {
+            D2D1_RECT_F r = D2D1::RectF(12, ny, kSetNavW - 12, ny + 38);
+            bool sel = g_setPage == i;
+            if (sel) SFill(r, navSel, 5);
+            else if (hot(r, false)) SFill(r, navHot, 5);
+            if (sel) SFill(D2D1::RectF(r.left, ny + 11, r.left + 3, ny + 27), g_accent, 1.5f);
+            SText(std::wstring(1, navs[i].icon), g_sfIcon, D2D1::RectF(r.left + 12, ny, r.left + 38, ny + 38), text);
+            SText(navs[i].name, g_sfNav, D2D1::RectF(r.left + 48, ny, r.right - 8, ny + 38), text);
+            hit(r, S_NAV, i, false);
+            ny += 42;
+        }
+    }
+
+    // ---- Page (right), scrolls ----
+    g_setScroll = std::clamp(g_setScroll, 0.f, g_setMaxScroll);
+    const float px0 = kSetNavW + 12, pageW = std::min(820.f, viewW - px0 - 28);
+    float x0 = px0, x1 = px0 + pageW, y = 22;
+    g_setRt->PushAxisAlignedClip(D2D1::RectF(kSetNavW, 0, viewW, viewH), D2D1_ANTIALIAS_MODE_ALIASED);
     g_setRt->SetTransform(D2D1::Matrix3x2F::Translation(0, -g_setScroll));
-    float x0 = 28, x1 = kSetW - 28, y = 20;
-    SText(L"Settings", g_sfTitle, D2D1::RectF(x0, y, x1, y + 44), text);
-    y += 60;
+    static const wchar_t* titles[] = {L"General", L"Appearance", L"Search", L"Files", L"About"};
+    SText(titles[g_setPage], g_sfTitle, D2D1::RectF(x0, y, x1, y + 44), text);
+    y += 62;
 
     auto head = [&](const wchar_t* t) {
+        y += 6;
         SText(t, g_sfHead, D2D1::RectF(x0 + 2, y, x1, y + 28), text);
         y += 32;
     };
     // A card row: icon, label and sub-label on the left; the control is drawn by `ctl` into the
-    // right part and returns its own hit rectangle(s).
-    auto row = [&](wchar_t icon, const std::wstring& label, const std::wstring& subl, auto ctl) {
-        D2D1_RECT_F r = D2D1::RectF(x0, y, x1, y + 66);
-        SFill(r, card, 6);
+    // right part and adds its own hit rectangle(s).
+    auto row = [&](wchar_t icon, const std::wstring& label, const std::wstring& subl, auto ctl, float ctlW = 300) {
+        D2D1_RECT_F r = D2D1::RectF(x0, y, x1, y + 68);
+        SFill(r, hot(r, true) ? cardHot : card, 6);
         SStroke(r, edge, 6);
-        SText(std::wstring(1, icon), g_sfIcon, D2D1::RectF(x0 + 16, y, x0 + 40, y + 66), text);
-        float tx = x0 + 56;
-        if (subl.empty()) SText(label, g_sfLabel, D2D1::RectF(tx, y, x1 - 220, y + 66), text);
-        else {
-            SText(label, g_sfLabel, D2D1::RectF(tx, y + 12, x1 - 220, y + 34), text);
-            SText(subl, g_sfSub, D2D1::RectF(tx, y + 33, x1 - 200, y + 52), sub);
-        }
+        if (icon) SText(std::wstring(1, icon), g_sfIcon, D2D1::RectF(x0 + 16, y, x0 + 42, y + 68), text);
+        // The control goes first so the labels can use all the room to its left.
+        size_t firstHit = g_setHits.size();
         ctl(r);
-        y += 70;
+        float tx = x0 + (icon ? 58 : 20), tr = x1 - ctlW;
+        if (g_setHits.size() > firstHit) {
+            tr = x1;
+            for (size_t k = firstHit; k < g_setHits.size(); k++) tr = std::min(tr, g_setHits[k].r.left - 16);
+            if (tr > x1 - 140) tr = x1 - 140;
+        }
+        if (subl.empty()) SText(label, g_sfLabel, D2D1::RectF(tx, y, tr, y + 68), text);
+        else {
+            SText(label, g_sfLabel, D2D1::RectF(tx, y + 13, tr, y + 35), text);
+            SText(subl, g_sfSub, D2D1::RectF(tx, y + 34, tr, y + 53), sub);
+        }
+        y += 72;
     };
-    auto toggle = [&](SetId id, bool on) {
-        return [=](const D2D1_RECT_F& r) {
+    auto toggle = [&](SetId id, bool on, int value = 0) {
+        return [=, &hot](const D2D1_RECT_F& r) {
             float cx = r.right - 20 - 40, cy = (r.top + r.bottom) / 2;
             D2D1_RECT_F t = D2D1::RectF(cx, cy - 10, cx + 40, cy + 10);
-            if (on) SFill(t, g_accent, 10);
+            D2D1_RECT_F area = D2D1::RectF(cx - 50, r.top, r.right, r.bottom);
+            bool h = hot(area, true);
+            if (on) SFill(t, h ? D2D1::ColorF(g_accent.r * 0.9f, g_accent.g * 0.9f, g_accent.b * 0.9f) : g_accent, 10);
             else {
-                SFill(t, D2D1::ColorF(0, 0, 0, 0.0f), 10);
+                SFill(t, h ? ctrlHot : D2D1::ColorF(0, 0, 0, 0.0f), 10);
                 SStroke(t, sub, 10);
             }
             g_setBrush->SetColor(on ? D2D1::ColorF(1, 1, 1) : sub);
-            g_setRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(on ? t.right - 10 : t.left + 10, cy), 6, 6), g_setBrush);
+            float knob = h ? 7.f : 6.f;
+            g_setRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(on ? t.right - 10 : t.left + 10, cy), knob, knob), g_setBrush);
             SText(on ? L"On" : L"Off", g_sfLabel, D2D1::RectF(cx - 44, cy - 12, cx - 10, cy + 12), text);
-            g_setHits.push_back({D2D1::RectF(cx - 50, r.top, r.right, r.bottom), id, 0});
+            g_setHits.push_back({area, id, value, true});
         };
     };
     auto segmented = [&](SetId id, std::vector<std::wstring> opts, int cur) {
-        return [=](const D2D1_RECT_F& r) {
+        return [=, &hot](const D2D1_RECT_F& r) {
             float w = 0;
             std::vector<float> ws;
             for (auto& o : opts) ws.push_back(SWidth(o, g_sfCenter) + 26), w += ws.back();
@@ -4492,81 +4862,240 @@ static void SetPaint() {
             SStroke(all, edge, 6);
             for (size_t i = 0; i < opts.size(); i++) {
                 D2D1_RECT_F s = D2D1::RectF(x + 3, cy - 13, x + ws[i] - 3, cy + 13);
+                D2D1_RECT_F hr = D2D1::RectF(x, cy - 16, x + ws[i], cy + 16);
                 if ((int)i == cur) SFill(s, g_accent, 4);
+                else if (hot(hr, true)) SFill(s, ctrlHot, 4);
                 SText(opts[i], g_sfCenter, s, (int)i == cur ? g_pal.selText : text);
-                g_setHits.push_back({D2D1::RectF(x, cy - 16, x + ws[i], cy + 16), id, (int)i});
+                g_setHits.push_back({hr, id, (int)i, true});
                 x += ws[i];
             }
         };
     };
-    auto button = [&](SetId id, const std::wstring& label, float right) {
+    // A push button at `right` DIPs from the card's right edge; returns its width and painter.
+    auto button = [&](SetId id, const std::wstring& label, float right, bool accent = false) {
         float w = SWidth(label, g_sfCenter) + 32;
-        return std::make_pair(w, [=](const D2D1_RECT_F& r) {
+        return std::make_pair(w, [=, &hot](const D2D1_RECT_F& r) {
             float cy = (r.top + r.bottom) / 2;
             D2D1_RECT_F b = D2D1::RectF(r.right - right - w, cy - 16, r.right - right, cy + 16);
-            SFill(b, ctrl, 6);
-            SStroke(b, edge, 6);
-            SText(label, g_sfCenter, b, text);
-            g_setHits.push_back({b, id, 0});
+            bool h = hot(b, true);
+            if (accent) SFill(b, h ? D2D1::ColorF(g_accent.r * 0.9f, g_accent.g * 0.9f, g_accent.b * 0.9f) : g_accent, 6);
+            else {
+                SFill(b, h ? ctrlHot : ctrl, 6);
+                SStroke(b, edge, 6);
+            }
+            SText(label, g_sfCenter, b, accent ? g_pal.selText : text);
+            g_setHits.push_back({b, id, 0, true});
         });
     };
+    auto pad = [&](float h) { y += h; };
 
-    head(L"General");
-    row(0xE765, L"Shortcut", g_setNote.empty() ? L"Opens Saerch from anywhere" : g_setNote, [&](const D2D1_RECT_F& r) {
-        std::wstring label = g_setRecording ? L"Press keys…  (Esc cancels)" : g_cfg.hotkeyText;
-        float w = std::max(150.f, SWidth(label, g_sfCenter) + 32), cy = (r.top + r.bottom) / 2;
-        D2D1_RECT_F b = D2D1::RectF(r.right - 20 - w, cy - 16, r.right - 20, cy + 16);
-        SFill(b, ctrl, 6);
-        SStroke(b, g_setRecording ? g_accent : edge, 6);
-        SText(label, g_sfCenter, b, text);
-        g_setHits.push_back({b, S_HOTKEY, 0});
-    });
-    row(0xE7E8, L"Start with Windows", L"Runs quietly in the tray when you sign in", toggle(S_STARTUP, StartupEnabled()));
-
-    head(L"Appearance");
-    row(0xE790, L"Theme", L"", segmented(S_THEME, {L"System", L"Light", L"Dark"}, (int)g_cfg.theme));
-    row(0xF5ED, L"Mica background", L"Your wallpaper, blurred, behind the bar", toggle(S_BLUR, g_cfg.blur));
-    row(0xE945, L"Animations", L"Fade in and slide the selection", toggle(S_ANIM, g_cfg.animations));
-
-    head(L"Search");
-    {
-        std::vector<std::wstring> names;
-        for (auto& e : kEngines) names.push_back(e.name);
-        row(0xE774, L"Web search", L"", segmented(S_ENGINE, names, g_cfg.webEngine));
-    }
-    row(0xE8B7, L"Files and folders", L"Desktop, Documents, Downloads, Pictures, Music, Videos, OneDrive", toggle(S_FILES, g_cfg.files));
-    {
-        std::wstring list;
-        for (auto& f : g_cfg.extraFolders) list += (list.empty() ? L"" : L";  ") + f;
-        auto add = button(S_FOLDER_ADD, L"Add folder…", 20);
-        auto clear = button(S_FOLDER_CLEAR, L"Clear", 20 + add.first + 8);
-        row(0xE8F4, L"More folders to search", list.empty() ? L"None" : list, [&](const D2D1_RECT_F& r) {
-            add.second(r);
-            if (!g_cfg.extraFolders.empty()) clear.second(r);
+    if (g_setPage == 0) {  // ---- General ----
+        row(0xE765, L"Shortcut", g_setNote.empty() ? L"Opens Saerch from anywhere. Click to change it" : g_setNote,
+            [&](const D2D1_RECT_F& r) {
+                std::wstring label = g_setRecording ? L"Press keys…  (Esc cancels)" : g_cfg.hotkeyText;
+                float w = std::max(150.f, SWidth(label, g_sfCenter) + 32), cy = (r.top + r.bottom) / 2;
+                D2D1_RECT_F b = D2D1::RectF(r.right - 20 - w, cy - 16, r.right - 20, cy + 16);
+                SFill(b, hot(b, true) ? ctrlHot : ctrl, 6);
+                SStroke(b, g_setRecording ? g_accent : edge, 6);
+                SText(label, g_sfCenter, b, text);
+                hit(b, S_HOTKEY, 0);
+            });
+        row(0xE7E8, L"Start with Windows", L"Runs quietly in the tray when you sign in", toggle(S_STARTUP, StartupEnabled()));
+        row(0xE81C, L"Remember last search", L"Reopen with what you typed last time, selected", toggle(S_KEEP, g_cfg.keepQuery));
+        row(0xE7F4, L"Open on", L"Which screen the bar appears on", segmented(S_MONITOR, {L"Screen with mouse", L"Main screen"}, g_cfg.monitor));
+        head(L"Tips");
+        {
+            const wchar_t* tips =
+                L"Type ` on an empty bar to search files only.   Ctrl+1 / 2 / 3 / 4 pick a category.\n"
+                L"Ctrl+K shows actions for the selected result.   Hold Alt to see file paths.\n"
+                L"→ at the end of the text previews the selected file.   Ctrl+Y opens Quick Look.";
+            D2D1_RECT_F r = D2D1::RectF(x0, y, x1, y + 84);
+            SFill(r, card, 6);
+            SStroke(r, edge, 6);
+            SText(tips, g_sfWrap, D2D1::RectF(x0 + 20, y + 14, x1 - 20, y + 80), sub);
+            y += 88;
+        }
+    } else if (g_setPage == 1) {  // ---- Appearance ----
+        row(0xE790, L"Theme", L"", segmented(S_THEME, {L"System", L"Light", L"Dark"}, (int)g_cfg.theme));
+        row(0xE771, L"Accent colour", kAccents[std::clamp(g_cfg.accent, 0, (int)ARRAYSIZE(kAccents) - 1)].name,
+            [&](const D2D1_RECT_F& r) {
+                int n = (int)ARRAYSIZE(kAccents);
+                float d = 24, gap = 8, x = r.right - 20 - n * d - (n - 1) * gap, cy = (r.top + r.bottom) / 2;
+                for (int i = 0; i < n; i++) {
+                    D2D1_COLOR_F c = i == 0 ? D2D1::ColorF(0, 0, 0, 0) : D2D1::ColorF(kAccents[i].r, kAccents[i].g, kAccents[i].b);
+                    float sx = x + i * (d + gap) + d / 2;
+                    D2D1_RECT_F hr = D2D1::RectF(sx - d / 2 - 3, cy - d / 2 - 3, sx + d / 2 + 3, cy + d / 2 + 3);
+                    bool sel = std::clamp(g_cfg.accent, 0, n - 1) == i, h = hot(hr, true);
+                    float rr = d / 2 - (h ? 0 : 1);
+                    if (i == 0) {  // "Windows": the system accent, marked with a thin inner ring
+                        float sr = 0, sg = 0.47f, sb = 0.84f;
+                        SystemAccent(sr, sg, sb);
+                        g_setBrush->SetColor(D2D1::ColorF(sr, sg, sb));
+                        g_setRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, cy), rr, rr), g_setBrush);
+                        g_setBrush->SetColor(D2D1::ColorF(1, 1, 1, 0.9f));
+                        g_setRt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(sx, cy), rr - 5, rr - 5), g_setBrush, 1.5f);
+                    } else {
+                        g_setBrush->SetColor(c);
+                        g_setRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, cy), rr, rr), g_setBrush);
+                    }
+                    if (sel) {
+                        g_setBrush->SetColor(text);
+                        g_setRt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(sx, cy), d / 2 + 3, d / 2 + 3), g_setBrush, 2.f);
+                    }
+                    hit(hr, S_ACCENT, i);
+                }
+            }, 360);
+        row(0xF5ED, L"Mica background", L"Your wallpaper, blurred, behind the bar", toggle(S_BLUR, g_cfg.blur));
+        row(0xE793, L"Background tint", L"Lower shows more of the wallpaper", [&](const D2D1_RECT_F& r) {
+            float w = 220, x = r.right - 20 - w - 44, cy = (r.top + r.bottom) / 2;
+            float v = (g_cfg.opacity - 0.40f) / 0.60f;
+            D2D1_RECT_F track = D2D1::RectF(x, cy - 2, x + w, cy + 2);
+            SFill(track, g_dark ? D2D1::ColorF(1, 1, 1, 0.3f) : D2D1::ColorF(0, 0, 0, 0.25f), 2);
+            SFill(D2D1::RectF(x, cy - 2, x + w * v, cy + 2), g_accent, 2);
+            D2D1_RECT_F hr = D2D1::RectF(x - 10, cy - 14, x + w + 10, cy + 14);
+            bool h = hot(hr, true) || g_setDrag;
+            g_setBrush->SetColor(g_dark ? D2D1::ColorF(0.27f, 0.27f, 0.27f) : D2D1::ColorF(1, 1, 1));
+            g_setRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + w * v, cy), 10, 10), g_setBrush);
+            SStroke(D2D1::RectF(x + w * v - 10, cy - 10, x + w * v + 10, cy + 10), edge, 10);
+            g_setBrush->SetColor(g_accent);
+            float k = h ? 7.f : 5.f;
+            g_setRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + w * v, cy), k, k), g_setBrush);
+            SText(std::to_wstring((int)std::lround(g_cfg.opacity * 100)) + L"%", g_sfCenter, D2D1::RectF(x + w + 8, cy - 12, x + w + 52, cy + 12), text);
+            hit(hr, S_OPACITY, (int)x * 1000 + (int)w);  // value carries the track for dragging
         });
-    }
-    row(0xE721, L"Use Everything when it's running", Files::EverythingWindow() ? L"Everything is running" : L"Everything isn't running",
-        toggle(S_EVERYTHING, g_cfg.everything));
-    row(0xE82D, L"Online answers", L"Definitions, Wikipedia and exchange rates (sends the word you type)",
-        toggle(S_ONLINE, g_cfg.onlineAnswers));
-
-    head(L"Data");
-    {
-        auto rescan = button(S_RESCAN, L"Rescan", 20);
-        row(0xE72C, L"Rescan apps and files",
-            g_fileIndex ? std::to_wstring(g_apps.size()) + L" apps, " + std::to_wstring(g_fileIndex->entries.size()) + L" files and folders"
-                        : std::to_wstring(g_apps.size()) + L" apps",
-            rescan.second);
-        auto notes = button(S_NOTES, L"Open notes", 20);
-        auto data = button(S_DATA, L"Open folder", 20 + notes.first + 8);
-        row(0xE8B7, L"Notes, reminders and settings files", DataDir(), [&](const D2D1_RECT_F& r) {
-            notes.second(r);
-            data.second(r);
+        row(0xE945, L"Animations", L"Fade in, glide the panel and slide the selection", toggle(S_ANIM, g_cfg.animations));
+        head(L"Layout");
+        row(0xE740, L"Bar width", L"", segmented(S_WIDTH, {L"Compact", L"Standard", L"Wide"}, g_cfg.width));
+        row(0xE8FD, L"Results to show", L"Rows before the list scrolls", [&](const D2D1_RECT_F& r) {
+            float cy = (r.top + r.bottom) / 2, x = r.right - 20 - 128;
+            D2D1_RECT_F minus = D2D1::RectF(x, cy - 16, x + 36, cy + 16), plus = D2D1::RectF(x + 92, cy - 16, x + 128, cy + 16);
+            for (auto* b : {&minus, &plus}) {
+                SFill(*b, hot(*b, true) ? ctrlHot : ctrl, 6);
+                SStroke(*b, edge, 6);
+            }
+            SText(L"−", g_sfCenter, minus, g_cfg.rows > 3 ? text : sub);
+            SText(L"+", g_sfCenter, plus, g_cfg.rows < 14 ? text : sub);
+            SText(std::to_wstring(g_cfg.rows), g_sfCenter, D2D1::RectF(x + 36, cy - 16, x + 92, cy + 16), text);
+            hit(minus, S_ROWS_DOWN, 0);
+            hit(plus, S_ROWS_UP, 0);
         });
+        row(0xE8A0, L"Position", L"Where the bar opens on the screen", segmented(S_POSITION, {L"Upper", L"Centre"}, g_cfg.position));
+        row(0xE8FD, L"Category buttons", L"The Apps, Files and Actions buttons on the bar", toggle(S_CHIPS, g_cfg.chips));
+        row(0xE8B7, L"Always show file paths", L"Otherwise hold Alt to see them", toggle(S_PATHS, g_cfg.alwaysPaths));
+    } else if (g_setPage == 2) {  // ---- Search ----
+        {
+            std::vector<std::wstring> names;
+            for (auto& e : kEngines) names.push_back(e.name);
+            row(0xE774, L"Web search", L"", segmented(S_ENGINE, names, g_cfg.webEngine), 480);
+        }
+        head(L"Show in results");
+        row(0xE8EF, L"Calculator and currency", L"12*(3+4), 10 km in miles, 100 usd to inr", toggle(S_CALC, g_cfg.calc));
+        row(0xE823, L"World clock and dates", L"time in tokyo, days until christmas", toggle(S_CLOCK, g_cfg.clock));
+        row(0xE713, L"Windows Settings pages", L"Bluetooth, Display, Wi-Fi…", toggle(S_SETPAGES, g_cfg.settingsPages));
+        row(0xE7E8, L"Commands", L"Lock, sleep, restart, empty Recycle Bin…", toggle(S_COMMANDS, g_cfg.commands));
+        row(0xE721, L"Search the web row", L"The last row, which searches the web for your text", toggle(S_WEBROW, g_cfg.webRow));
+        row(0xE82D, L"Online answers", L"Definitions, Wikipedia and exchange rates (sends the word you type)",
+            toggle(S_ONLINE, g_cfg.onlineAnswers));
+        head(L"Ranking");
+        row(0xE9D9, L"Learn from what I open", L"Results you pick often move to the top", toggle(S_LEARN, g_cfg.learn));
+        {
+            auto reset = button(S_LEARN_RESET, L"Reset", 20);
+            row(0xE894, L"Forget what I've opened", L"Clears the learned ranking", reset.second);
+        }
+    } else if (g_setPage == 3) {  // ---- Files ----
+        row(0xE8B7, L"Search files and folders", L"Desktop, Documents, Downloads, Pictures, Music, Videos, OneDrive",
+            toggle(S_FILES, g_cfg.files));
+        {
+            std::wstring list;
+            for (auto& f : g_cfg.extraFolders) list += (list.empty() ? L"" : L";  ") + f;
+            auto add = button(S_FOLDER_ADD, L"Add folder…", 20);
+            auto clear = button(S_FOLDER_CLEAR, L"Clear", 20 + add.first + 8);
+            row(0xE8F4, L"More folders to search", list.empty() ? L"None" : list, [&](const D2D1_RECT_F& r) {
+                add.second(r);
+                if (!g_cfg.extraFolders.empty()) clear.second(r);
+            });
+        }
+        head(L"Everything");
+        {
+            bool running = Files::EverythingWindow() != nullptr;
+            bool installed = running || !EverythingExe().empty();
+            std::wstring status = running ? L"Running: instant results from every drive"
+                                  : installed ? L"Installed but not running"
+                                              : L"Not installed. Everything (voidtools.com) finds any file on your PC instantly";
+            auto get = button(S_EV_GET, installed ? L"Start Everything" : L"Install Everything", 20, true);
+            row(0xE721, L"Everything search", status, [&](const D2D1_RECT_F& r) {
+                if (!running) get.second(r);
+                else {
+                    float cy = (r.top + r.bottom) / 2;
+                    g_setBrush->SetColor(D2D1::ColorF(0.13f, 0.70f, 0.38f));
+                    g_setRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 120, cy), 5, 5), g_setBrush);
+                    SText(L"Connected", g_sfLabel, D2D1::RectF(r.right - 108, cy - 12, r.right - 20, cy + 12), text);
+                }
+            }, 420);
+        }
+        row(0xE71C, L"Use Everything for files", L"Falls back to Saerch's own index when Everything isn't running",
+            toggle(S_EVERYTHING, g_cfg.everything));
+        row(0xE7C3, L"Everything searches", L"", segmented(S_EV_SCOPE, {L"Whole PC", L"My folders only"}, g_cfg.evScope));
+        row(0xE7BA, L"Hide system files", L"Leave out Windows, Program Files, AppData and the Recycle Bin", toggle(S_EV_HIDE, g_cfg.evHideSystem));
+        head(L"Index");
+        {
+            auto rescan = button(S_RESCAN, L"Rescan", 20);
+            row(0xE72C, L"Rescan apps and files",
+                g_fileIndex ? std::to_wstring(g_apps.size()) + L" apps, " + std::to_wstring(g_fileIndex->entries.size()) + L" files and folders"
+                            : std::to_wstring(g_apps.size()) + L" apps",
+                rescan.second);
+        }
+    } else {  // ---- About ----
+        {
+            D2D1_RECT_F r = D2D1::RectF(x0, y, x1, y + 120);
+            SFill(r, card, 6);
+            SStroke(r, edge, 6);
+            DrawLogo(x0 + 24, y + 24, 72);
+            SText(L"Saerch", g_sfTitle, D2D1::RectF(x0 + 120, y + 22, x1 - 20, y + 62), text);
+            SText(std::wstring(L"Version ") + kVersion + L"  ·  A Spotlight-style launcher for Windows", g_sfLabel,
+                  D2D1::RectF(x0 + 121, y + 62, x1 - 20, y + 84), sub);
+            SText(L"MIT licence  ·  © 2026 Amith-John", g_sfSub, D2D1::RectF(x0 + 121, y + 84, x1 - 20, y + 102), sub);
+            y += 124;
+        }
+        {
+            std::wstring status = g_updState == 1   ? L"Checking…"
+                                  : g_updState == 2 ? L"You have the latest version"
+                                  : g_updState == 3 ? L"Version " + g_updVersion + L" is available"
+                                  : g_updState == 4 ? L"Couldn't reach GitHub. Check your connection"
+                                                    : L"See if there's a newer version on GitHub";
+            auto check = button(S_UPDATE, L"Check now", 20);
+            auto get = button(S_UPDATE_GET, L"Download", 20, true);
+            row(0xE895, L"Updates", status, [&](const D2D1_RECT_F& r) {
+                if (g_updState == 3) get.second(r);
+                else check.second(r);
+            });
+        }
+        {
+            auto gh = button(S_GITHUB, L"Open", 20);
+            row(0xE774, L"Project page", L"github.com/Amith-John/Saerch: source code, releases and issues", gh.second);
+        }
+        head(L"Your data");
+        {
+            auto notes = button(S_NOTES, L"Open notes", 20);
+            auto data = button(S_DATA, L"Open folder", 20 + notes.first + 8);
+            row(0xE8B7, L"Notes, reminders and settings", DataDir(), [&](const D2D1_RECT_F& r) {
+                notes.second(r);
+                data.second(r);
+            });
+            auto reset = button(S_RESET_ALL, L"Reset", 20);
+            row(0xE777, L"Reset all settings", L"Back to the defaults (keeps notes, reminders and learning)", reset.second);
+        }
     }
-    y += 12;
+    pad(16);
     float contentH = y;
     g_setRt->SetTransform(D2D1::Matrix3x2F::Identity());
+    g_setRt->PopAxisAlignedClip();
+    // A thin scroll indicator when the page is taller than the window.
+    if (contentH > viewH) {
+        float trackH = viewH - 16, thumbH = std::max(30.f, trackH * viewH / contentH);
+        float thumbY = 8 + (trackH - thumbH) * (g_setScroll / std::max(1.f, contentH - viewH));
+        SFill(D2D1::RectF(viewW - 6, thumbY, viewW - 3, thumbY + thumbH), g_dark ? D2D1::ColorF(1, 1, 1, 0.3f) : D2D1::ColorF(0, 0, 0, 0.3f), 1.5f);
+    }
     HRESULT ehr = g_setRt->EndDraw();
     g_setSwap->Present(1, 0);
     g_rt->SetTarget(oldTarget);
@@ -4574,10 +5103,8 @@ static void SetPaint() {
     g_rt->SetDpi(96.f * g_scale, 96.f * g_scale);
     if (ehr == D2DERR_RECREATE_TARGET) SetReleaseSurface();
     // Keep the scroll range in step with the content.
-    RECT rc;
-    GetClientRect(g_setHwnd, &rc);
-    float viewH = rc.bottom * 96.f / GetDpiForWindow(g_setHwnd);
     float maxScroll = std::max(0.f, contentH - viewH);
+    g_setMaxScroll = maxScroll;  // the wheel stops here, so the page never overshoots and snaps back
     if (g_setScroll > maxScroll) {
         g_setScroll = maxScroll;
         InvalidateRect(g_setHwnd, nullptr, FALSE);
@@ -4620,43 +5147,108 @@ static void SetAddFolder() {
     d->Release();
 }
 
-static void SetClick(float x, float y) {
-    y += g_setScroll;
-    for (auto& h : g_setHits) {
-        if (x < h.r.left || x > h.r.right || y < h.r.top || y > h.r.bottom) continue;
-        switch (h.id) {
-            case S_HOTKEY:
-                g_setRecording = !g_setRecording;
-                if (g_setRecording) UnregisterHotKey(g_hwnd, HOTKEY_ID);  // so the current shortcut can be pressed
-                else SetRegisterHotkey();
-                break;
-            case S_STARTUP: SetStartup(!StartupEnabled()); break;
-            case S_THEME: SetIni(L"Theme", h.value == 0 ? L"System" : h.value == 1 ? L"Light" : L"Dark"); break;
-            case S_BLUR: SetIni(L"Blur", g_cfg.blur ? L"0" : L"1"); break;
-            case S_ANIM: SetIni(L"Animations", g_cfg.animations ? L"0" : L"1"); break;
-            case S_ENGINE: SetIni(L"WebEngine", kEngines[h.value].name); break;
-            case S_FILES:
-                SetIni(L"FileSearch", g_cfg.files ? L"0" : L"1");
-                if (g_cfg.files) StartFileIndex();
-                break;
-            case S_FOLDER_ADD: SetAddFolder(); break;
-            case S_FOLDER_CLEAR:
-                SetIni(L"Folders", L"");
-                StartFileIndex();
-                break;
-            case S_EVERYTHING: SetIni(L"UseEverything", g_cfg.everything ? L"0" : L"1"); break;
-            case S_ONLINE: SetIni(L"OnlineAnswers", g_cfg.onlineAnswers ? L"0" : L"1"); break;
-            case S_RESCAN:
-                StartIndex(g_hwnd);
-                StartFileIndex();
-                break;
-            case S_NOTES: DoActionCommand(L"notes"); break;
-            case S_DATA: ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
-            default: break;
-        }
-        InvalidateRect(g_setHwnd, nullptr, FALSE);
-        return;
+// Index of the hit rectangle under a point (DIPs, client coordinates), or -1.
+static int SetHitAt(float x, float y) {
+    for (int i = (int)g_setHits.size() - 1; i >= 0; i--) {
+        const SetHit& h = g_setHits[i];
+        float yy = y + (h.scrolls ? g_setScroll : 0);
+        if (x >= h.r.left && x <= h.r.right && yy >= h.r.top && yy <= h.r.bottom) return i;
     }
+    return -1;
+}
+
+// Sets the tint from a point on the slider track.
+static void SetSliderAt(float x, int value, bool save) {
+    float tx = (float)(value / 1000), tw = (float)(value % 1000);
+    float v = std::clamp((x - tx) / std::max(1.f, tw), 0.f, 1.f);
+    int pct = (int)std::lround(40 + v * 60);
+    g_cfg.opacity = pct / 100.f;
+    LoadPalette();
+    if (save) SetIni(L"Opacity", std::to_wstring(pct));
+    InvalidateRect(g_setHwnd, nullptr, FALSE);
+}
+static int g_setSliderValue = 0;
+
+static void SetClick(float x, float y) {
+    int i = SetHitAt(x, y);
+    if (i < 0) return;
+    SetHit h = g_setHits[i];
+    auto flip = [](const wchar_t* key, bool cur) { SetIni(key, cur ? L"0" : L"1"); };
+    switch (h.id) {
+        case S_NAV:
+            if (g_setPage != h.value) g_setPage = h.value, g_setScroll = 0;
+            break;
+        case S_HOTKEY:
+            g_setRecording = !g_setRecording;
+            if (g_setRecording) UnregisterHotKey(g_hwnd, HOTKEY_ID);  // so the current shortcut can be pressed
+            else SetRegisterHotkey();
+            break;
+        case S_STARTUP: SetStartup(!StartupEnabled()); break;
+        case S_KEEP: flip(L"RememberSearch", g_cfg.keepQuery); break;
+        case S_MONITOR: SetIni(L"Monitor", h.value ? L"Primary" : L"Mouse"); break;
+        case S_THEME: SetIni(L"Theme", h.value == 0 ? L"System" : h.value == 1 ? L"Light" : L"Dark"); break;
+        case S_ACCENT: SetIni(L"Accent", kAccents[h.value].name); break;
+        case S_BLUR: flip(L"Blur", g_cfg.blur); break;
+        case S_ANIM: flip(L"Animations", g_cfg.animations); break;
+        case S_WIDTH: SetIni(L"Width", h.value == 0 ? L"Compact" : h.value == 1 ? L"Standard" : L"Wide"); break;
+        case S_ROWS_DOWN: SetIni(L"Rows", std::to_wstring(std::max(3, g_cfg.rows - 1))); break;
+        case S_ROWS_UP: SetIni(L"Rows", std::to_wstring(std::min(14, g_cfg.rows + 1))); break;
+        case S_POSITION: SetIni(L"Position", h.value ? L"Centre" : L"Upper"); break;
+        case S_CHIPS: flip(L"CategoryButtons", g_cfg.chips); break;
+        case S_PATHS: flip(L"AlwaysShowPaths", g_cfg.alwaysPaths); break;
+        case S_ENGINE: SetIni(L"WebEngine", kEngines[h.value].name); break;
+        case S_CALC: flip(L"Calculator", g_cfg.calc); break;
+        case S_CLOCK: flip(L"WorldClock", g_cfg.clock); break;
+        case S_SETPAGES: flip(L"SettingsPages", g_cfg.settingsPages); break;
+        case S_COMMANDS: flip(L"Commands", g_cfg.commands); break;
+        case S_WEBROW: flip(L"WebRow", g_cfg.webRow); break;
+        case S_ONLINE: flip(L"OnlineAnswers", g_cfg.onlineAnswers); break;
+        case S_LEARN: flip(L"Learn", g_cfg.learn); break;
+        case S_LEARN_RESET:
+            if (MessageBoxW(g_setHwnd, L"Forget which results you've opened? The ranking starts fresh.", L"Saerch",
+                            MB_OKCANCEL | MB_ICONQUESTION) == IDOK)
+                ResetLearn();
+            break;
+        case S_FILES:
+            flip(L"FileSearch", g_cfg.files);
+            if (g_cfg.files) StartFileIndex();
+            break;
+        case S_FOLDER_ADD: SetAddFolder(); break;
+        case S_FOLDER_CLEAR:
+            SetIni(L"Folders", L"");
+            StartFileIndex();
+            break;
+        case S_EVERYTHING: flip(L"UseEverything", g_cfg.everything); break;
+        case S_EV_GET:
+            GetEverything();
+            SetTimer(g_setHwnd, 1, 2000, nullptr);  // repaint the status once it has started
+            break;
+        case S_EV_SCOPE: SetIni(L"EverythingScope", h.value ? L"Folders" : L"PC"); break;
+        case S_EV_HIDE: flip(L"EverythingHideSystem", g_cfg.evHideSystem); break;
+        case S_RESCAN:
+            StartIndex(g_hwnd);
+            StartFileIndex();
+            break;
+        case S_NOTES: DoActionCommand(L"notes"); break;
+        case S_DATA: ShellExecuteW(nullptr, L"open", DataDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+        case S_UPDATE: CheckForUpdates(); break;
+        case S_UPDATE_GET:
+            ShellExecuteW(nullptr, L"open", g_updUrl.empty() ? L"https://github.com/Amith-John/Saerch/releases/latest" : g_updUrl.c_str(),
+                          nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case S_GITHUB: ShellExecuteW(nullptr, L"open", L"https://github.com/Amith-John/Saerch", nullptr, nullptr, SW_SHOWNORMAL); break;
+        case S_RESET_ALL:
+            if (MessageBoxW(g_setHwnd, L"Reset all settings to their defaults?", L"Saerch", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
+                DeleteFileW(g_iniPath.c_str());
+                LoadConfig();  // writes a fresh default file
+                IniChanged();
+                LoadPalette();
+                SetRegisterHotkey();
+            }
+            break;
+        default: break;
+    }
+    InvalidateRect(g_setHwnd, nullptr, FALSE);
 }
 
 // Turns a key press into a shortcut while recording. Returns true when handled.
@@ -4688,6 +5280,7 @@ static bool SetRecordKey(WPARAM vk) {
 }
 
 static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    float s = 96.f / GetDpiForWindow(hwnd);
     switch (msg) {
         case WM_PAINT: {
             PAINTSTRUCT ps;
@@ -4701,19 +5294,72 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_SIZE:
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        case WM_GETMINMAXINFO: {
+            auto* mm = (MINMAXINFO*)lp;
+            mm->ptMinTrackSize.x = (LONG)(720 / s);
+            mm->ptMinTrackSize.y = (LONG)(460 / s);
+            return 0;
+        }
         case WM_DPICHANGED: {
             RECT* r = (RECT*)lp;
             SafeRelease(g_setBuf);  // recreated at the new DPI
             SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
+        case WM_TIMER:
+            KillTimer(hwnd, wp);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_LBUTTONDOWN: {
+            float x = GET_X_LPARAM(lp) * s, y = GET_Y_LPARAM(lp) * s;
+            int i = SetHitAt(x, y);
+            if (i >= 0 && g_setHits[i].id == S_OPACITY) {
+                g_setDrag = true;
+                g_setSliderValue = g_setHits[i].value;
+                SetCapture(hwnd);
+                SetSliderAt(x, g_setSliderValue, false);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            float x = GET_X_LPARAM(lp) * s, y = GET_Y_LPARAM(lp) * s;
+            g_setMouse = D2D1::Point2F(x, y);
+            if (g_setDrag) {
+                SetSliderAt(x, g_setSliderValue, false);
+                return 0;
+            }
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            int hot = SetHitAt(x, y);
+            // Cards highlight too, so repaint whenever the mouse moves to another control or card.
+            static float lastY = -1;
+            bool cardChange = std::fabs(y - lastY) > 4;
+            lastY = y;
+            if (hot != g_setHot || cardChange) {
+                g_setHot = hot;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            SetCursor(LoadCursorW(nullptr, hot >= 0 ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            g_setMouse = D2D1::Point2F(-1, -1);
+            g_setHot = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         case WM_LBUTTONUP: {
-            float s = 96.f / GetDpiForWindow(hwnd);
-            SetClick(GET_X_LPARAM(lp) * s, GET_Y_LPARAM(lp) * s);
+            float x = GET_X_LPARAM(lp) * s, y = GET_Y_LPARAM(lp) * s;
+            if (g_setDrag) {
+                g_setDrag = false;
+                ReleaseCapture();
+                SetSliderAt(x, g_setSliderValue, true);
+                return 0;
+            }
+            SetClick(x, y);
             return 0;
         }
         case WM_MOUSEWHEEL:
-            g_setScroll = std::max(0.f, g_setScroll - GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA * 60.f);
+            g_setScroll = std::clamp(g_setScroll - GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA * 60.f, 0.f, g_setMaxScroll);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_KEYDOWN:
@@ -4721,6 +5367,12 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (SetRecordKey(wp)) return 0;
             if (wp == VK_ESCAPE) {
                 DestroyWindow(hwnd);
+                return 0;
+            }
+            if (wp == VK_TAB && GetKeyState(VK_CONTROL) < 0) {  // Ctrl+Tab / Ctrl+Shift+Tab switch pages
+                g_setPage = (g_setPage + (GetKeyState(VK_SHIFT) < 0 ? 4 : 1)) % 5;
+                g_setScroll = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
             break;
@@ -4731,11 +5383,7 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (g_setRecording && (wp & 0xFFF0) == SC_KEYMENU) return 0;
             break;
         case WM_SETTINGCHANGE:
-            LoadPalette();
-            {
-                BOOL dark = g_dark;
-                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-            }
+            LoadPalette();  // also updates this window's title bar (SetThemeChanged)
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         case WM_DESTROY:
@@ -4778,13 +5426,15 @@ static void OpenSettings() {
     typedef HRESULT(WINAPI * GetDpiForMonitor_t)(HMONITOR, int, UINT*, UINT*);
     static auto getDpi = (GetDpiForMonitor_t)GetProcAddress(LoadLibraryW(L"shcore.dll"), "GetDpiForMonitor");
     if (getDpi) getDpi(mon, 0, &dpi, &dy);
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r = {0, 0, MulDiv((int)kSetW, dpi, 96), MulDiv((int)std::min(kSetH, (mi.rcWork.bottom - mi.rcWork.top) * 96.f / dpi - 60), dpi, 96)};
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    float workW = (mi.rcWork.right - mi.rcWork.left) * 96.f / dpi, workH = (mi.rcWork.bottom - mi.rcWork.top) * 96.f / dpi;
+    RECT r = {0, 0, MulDiv((int)std::min(kSetW, workW - 40), dpi, 96), MulDiv((int)std::min(kSetH, workH - 60), dpi, 96)};
     AdjustWindowRectExForDpi(&r, style, FALSE, 0, dpi);
     int w = r.right - r.left, h = r.bottom - r.top;
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - h) / 2;
     g_setScroll = 0;
     g_setNote.clear();
+    g_setMouse = D2D1::Point2F(-1, -1);
     g_setHwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, L"SaerchSettings", L"Saerch Settings", style, x, y, w, h, nullptr, nullptr, g_hinst, nullptr);
     if (!g_setHwnd) return;
     BOOL dark = g_dark;
@@ -4796,6 +5446,7 @@ static void OpenSettings() {
     ShowWindow(g_setHwnd, SW_SHOW);
     SetForegroundWindow(g_setHwnd);
 }
+
 
 // ---------------------------------------------------------------------------------------------
 // Window procedure
@@ -4839,6 +5490,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else ShowLauncher();
             }
             return 0;
+        case WM_APP_SETTINGS:
+            OpenSettings();
+            return 0;
+        case WM_APP_UPDATE: {  // the About page's update check finished
+            auto* r = (std::pair<std::wstring, std::wstring>*)lp;
+            if (r->first.empty()) g_updState = 4;
+            else {
+                g_updVersion = r->first;
+                g_updUrl = r->second;
+                g_updState = CompareVersions(r->first, kVersion) > 0 ? 3 : 2;
+            }
+            delete r;
+            if (g_setHwnd) InvalidateRect(g_setHwnd, nullptr, FALSE);
+            return 0;
+        }
         case WM_APP_SHOW:
             ShowLauncher();
             return 0;
@@ -5031,7 +5697,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_lastIndex = NowSec();
             if (!apps->empty()) {
                 g_apps = std::move(*apps);
-                if (g_visible && !g_text.empty()) Refresh();
+                if (g_visible && (!g_text.empty() || g_category)) Refresh();
                 // Warm every icon in the background so results never show placeholders.
                 for (auto& a : g_apps) RequestIcon(a, false);
             }
@@ -5083,7 +5749,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_COPYDATA: {  // Everything's reply to a file search
             std::vector<Files::EvItem> items;
-            if (!Files::EverythingParse((const COPYDATASTRUCT*)lp, items)) return FALSE;
+            DWORD id = 0;
+            if (!Files::EverythingParse((const COPYDATASTRUCT*)lp, items, id)) return FALSE;
+            if (id != g_evAskedId) return TRUE;  // an older search; a newer reply is on its way
             g_evItems = std::move(items);
             g_evFor = g_evAsked;
             RefreshKeep();
@@ -5107,6 +5775,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SETTINGCHANGE:
+            UpdateTrayIcon();
+            [[fallthrough]];
         case WM_DWMCOLORIZATIONCOLORCHANGED:
             if (msg == WM_SETTINGCHANGE && wp == SPI_SETDESKWALLPAPER) RequestWallpaper(g_monRc);
             LoadPalette();
@@ -5146,21 +5816,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     g_hinst = hInst;
+    // --background: start in the tray (sign-in).  --settings: open Settings.  --quit: close the
+    // running copy (the installer and uninstaller use it).
     bool background = cmdLine && wcsstr(cmdLine, L"--background");
+    bool settings = cmdLine && wcsstr(cmdLine, L"--settings");
+    bool quit = cmdLine && wcsstr(cmdLine, L"--quit");
+    SetCurrentProcessExplicitAppUserModelID(L"AmithJohn.Saerch");  // matches the Start menu shortcut
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Saerch.SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        // Already running: ask it to open, then quit.
+        // Already running: ask it to open (or close), then quit.
         if (HWND other = FindWindowW(L"SaerchWnd", nullptr)) {
             DWORD pid = 0;
             GetWindowThreadProcessId(other, &pid);
             AllowSetForegroundWindow(pid);
-            PostMessageW(other, WM_APP_SHOW, 0, 0);
+            PostMessageW(other, quit ? WM_CLOSE : settings ? WM_APP_SETTINGS : WM_APP_SHOW, 0, 0);
         }
         return 0;
     }
+    if (quit) return 0;  // nothing running
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    bool firstRun = GetFileAttributesW((DataDir() + L"\\settings.ini").c_str()) == INVALID_FILE_ATTRIBUTES;
     OleInitialize(nullptr);  // COM plus drag and drop
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2d);
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&g_dw);
@@ -5185,10 +5862,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     RegisterClassExW(&wc);
     // No redirection bitmap: the content comes from a DirectComposition swap chain with alpha.
     g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName,
-                             L"Saerch", WS_POPUP, 0, 0, (int)(kWidth + 2 * kMargin),
+                             L"Saerch", WS_POPUP, 0, 0, (int)(BarW() + 2 * kMargin),
                              (int)(kInputH + 2 * kMargin), nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) return 1;
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    // Everything may run elevated (as a service helper); let its replies through UIPI.
+    ChangeWindowMessageFilterEx(g_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(g_hwnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
 
     if (!RegisterHotKey(g_hwnd, HOTKEY_ID, g_cfg.hotMods | MOD_NOREPEAT, g_cfg.hotVk)) {
         std::wstring m = L"The shortcut " + g_cfg.hotkeyText +
@@ -5239,7 +5919,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     SetTimer(g_hwnd, TIMER_FILES, 3000, nullptr);  // index files once the app list is done
     StartFolderWatch(g_hwnd);
     AddTray();
-    if (!background) ShowLauncher();
+    if (settings) OpenSettings();
+    else if (!background) ShowLauncher();
+    if (firstRun)
+        Notify(L"Saerch is ready", L"Press " + g_cfg.hotkeyText + L" to search. Right-click the tray icon for Settings.");
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {

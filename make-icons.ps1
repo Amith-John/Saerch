@@ -1,15 +1,16 @@
-# Draws Saerch's app and tray icons: a bold S (from a real typeface) with orange tips on a warm
-# white tile, with orange glowing in from the top-right and bottom-left corners.
-#   .\make-icons.ps1              -> preview sheet in build\icon-preview\saerch-icons.png
-#   .\make-icons.ps1 -Apply F1    -> writes src\app.ico (typeface F1..F4) and src\tray-light.ico / tray-dark.ico
-param([string]$Apply = "")
+# Draws Saerch's icons, design "G3 (Plain)": a blue rounded tile (navy at the bottom-left, bright
+# blue at the top-right, with a soft light glow in that corner), a white six-armed asterisk and a
+# cyan cursor underscore. The tray icon is the same mark as a plain "*_" glyph.
+#   .\make-icons.ps1          -> preview sheet in build\icon-preview\saerch-icons.png
+#   .\make-icons.ps1 -Apply   -> writes src\app.ico, src\tray-light.ico (white, for a dark taskbar)
+#                                and src\tray-dark.ico (dark, for a light taskbar)
+param([switch]$Apply)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 Add-Type -ReferencedAssemblies System.Drawing @'
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using System.IO;
 using System.Collections.Generic;
 
@@ -35,74 +36,6 @@ public static class SaerchIcons {
         g.Clear(Color.Transparent);
         return g;
     }
-
-    // ---- typefaces -----------------------------------------------------------------------------
-    static FontFamily Family(string prefix) {
-        foreach (var f in new InstalledFontCollection().Families)
-            if (f.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return f;
-        return FontFamily.GenericSansSerif;
-    }
-    static void Face(string key, out FontFamily fam, out FontStyle style) {
-        style = FontStyle.Regular;
-        if (key == "F2") fam = Family("Bahnschrift SemiBold");
-        else if (key == "F3") { fam = Family("Century Gothic"); style = FontStyle.Bold; }
-        else if (key == "F4") fam = Family("Segoe UI Black");
-        else fam = Family("Segoe UI Variable Display Semib");
-    }
-    public static string FaceName(string key) {
-        FontFamily f; FontStyle s; Face(key, out f, out s);
-        return f.Name + (s == FontStyle.Bold ? " Bold" : "");
-    }
-    // The S outline, scaled to `height` and centred on (cx, cy).
-    static GraphicsPath GlyphS(string key, float height, float cx, float cy) {
-        FontFamily fam; FontStyle style;
-        Face(key, out fam, out style);
-        var p = new GraphicsPath();
-        p.AddString("S", fam, (int)style, 400f, new PointF(0, 0), StringFormat.GenericTypographic);
-        var b = p.GetBounds();
-        float sc = height / b.Height;
-        var m = new Matrix();
-        m.Translate(-(b.X + b.Width / 2), -(b.Y + b.Height / 2), MatrixOrder.Append);
-        m.Scale(sc, sc, MatrixOrder.Append);
-        m.Translate(cx, cy, MatrixOrder.Append);
-        p.Transform(m);
-        return p;
-    }
-    // Regions that catch the two ends of the S: past a slanted cut near the top-right and the
-    // bottom-left. Coordinates are fractions of the glyph's bounding box.
-    static Region Tips(RectangleF b) {
-        Func<float, float, PointF> P = (fx, fy) => new PointF(b.X + b.Width * fx, b.Y + b.Height * fy);
-        var top = new GraphicsPath();
-        top.AddPolygon(new[] { P(0.62f, -0.1f), P(1.2f, -0.1f), P(1.2f, 0.47f), P(0.80f, 0.47f) });
-        var bot = new GraphicsPath();
-        bot.AddPolygon(new[] { P(0.38f, 1.1f), P(-0.2f, 1.1f), P(-0.2f, 0.53f), P(0.20f, 0.53f) });
-        var r = new Region(top);
-        r.Union(bot);
-        return r;
-    }
-    static void PaintS(Graphics g, GraphicsPath s, Color body, bool shadow) {
-        var b = s.GetBounds();
-        if (shadow) {  // soft layered shadow below the letter
-            for (int k = 1; k <= 4; k++) {
-                using (var sh = (GraphicsPath)s.Clone()) {
-                    var m = new Matrix(); m.Translate(0, 1.6f * k); sh.Transform(m);
-                    using (var br = new SolidBrush(Color.FromArgb(18, 120, 50, 10))) g.FillPath(br, sh);
-                }
-            }
-        }
-        using (var br = new LinearGradientBrush(new PointF(0, b.Top), new PointF(0, b.Bottom),
-                   Color.FromArgb(body.A, body.R + (255 - body.R) / 8, body.G + (255 - body.G) / 8, body.B + (255 - body.B) / 8), body))
-            g.FillPath(br, s);
-        var old = g.Clip;
-        using (var tips = Tips(b)) {
-            g.SetClip(tips, CombineMode.Intersect);
-            using (var ob = new LinearGradientBrush(new PointF(b.Left, b.Top), new PointF(b.Right, b.Bottom), C("#FF8A3D"), C("#FF4A12")))
-                g.FillPath(ob, s);
-        }
-        g.Clip = old;
-    }
-
-    // ---- the tile ------------------------------------------------------------------------------
     static void Glow(Graphics g, float cx, float cy, float r, Color c, int alpha) {
         using (var gp = new GraphicsPath()) {
             gp.AddEllipse(cx - r, cy - r, 2 * r, 2 * r);
@@ -114,23 +47,42 @@ public static class SaerchIcons {
             }
         }
     }
-    public static Bitmap App(string key, int size) {
+    // Six arms with round ends: three strokes through the centre at 90, 30 and 150 degrees.
+    static void Asterisk(Graphics g, float cx, float cy, float arm, float width, Brush b) {
+        using (var pen = new Pen(b, width)) {
+            pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+            for (int i = 0; i < 3; i++) {
+                double a = (90 + i * 60) * Math.PI / 180;
+                float dx = (float)Math.Cos(a) * arm, dy = (float)Math.Sin(a) * arm;
+                g.DrawLine(pen, cx - dx, cy - dy, cx + dx, cy + dy);
+            }
+        }
+    }
+
+    public static Bitmap App(int size) {
         var big = new Bitmap(512, 512);
         using (var g = G(big)) {
-            g.ScaleTransform(2, 2);  // draw on the 256 grid at 2x, then downsample
-            var r = new RectangleF(14, 14, 228, 228);
-            using (var tile = Round(r, 54)) {
+            g.ScaleTransform(2, 2);  // drawn on a 256 grid at 2x, then downsampled
+            // Small sizes get a tile that fills more of the square and a bolder mark.
+            bool small = size <= 24;
+            var r = small ? new RectangleF(6, 6, 244, 244) : new RectangleF(14, 14, 228, 228);
+            using (var tile = Round(r, small ? 50 : 54)) {
                 g.SetClip(tile);
-                using (var b = new LinearGradientBrush(new PointF(14, 14), new PointF(242, 242), C("#FFFBF7"), C("#FFF2E8")))
+                using (var b = new LinearGradientBrush(new PointF(r.Left, r.Bottom), new PointF(r.Right, r.Top), C("#0B2A6B"), C("#2E8BFF")))
                     g.FillRectangle(b, 0, 0, 256, 256);
-                Glow(g, 250, 6, 175, C("#FF8A3D"), 205);
-                Glow(g, 6, 250, 175, C("#FF8A3D"), 205);
-                Glow(g, 250, 6, 80, C("#FF5A1F"), 110);
-                Glow(g, 6, 250, 80, C("#FF5A1F"), 110);
+                Glow(g, 236, 24, 150, Color.White, 70);
+                Glow(g, 236, 24, 60, Color.White, 60);
                 g.ResetClip();
-                using (var pen = new Pen(Color.FromArgb(36, 140, 70, 20), 1.5f)) g.DrawPath(pen, tile);
+                using (var pen = new Pen(Color.FromArgb(70, 255, 255, 255), 2f)) g.DrawPath(pen, tile);
             }
-            using (var s = GlyphS(key, 150, 128, 128)) PaintS(g, s, C("#17171A"), true);
+            float cx = 112, cy = 112, arm = small ? 64 : 56, w = small ? 36 : 29;
+            for (int k = 1; k <= 4; k++)  // soft shadow under the asterisk
+                using (var sb = new SolidBrush(Color.FromArgb(16, 0, 10, 40))) Asterisk(g, cx, cy + 2.2f * k, arm, w, sb);
+            using (var wb = new SolidBrush(Color.White)) Asterisk(g, cx, cy, arm, w, wb);
+            // The cursor: a cyan rounded bar at the bottom-right, glowing.
+            var cur = small ? new RectangleF(150, 174, 72, 30) : new RectangleF(156, 180, 60, 22);
+            Glow(g, cur.X + cur.Width / 2, cur.Y + cur.Height / 2, 52, C("#3DD6FF"), 90);
+            using (var p = Round(cur, cur.Height * 0.42f)) using (var cb = new SolidBrush(C("#3DD6FF"))) g.FillPath(cb, p);
         }
         var bmp = new Bitmap(size, size);
         using (var g = G(bmp)) g.DrawImage(big, 0, 0, size, size);
@@ -138,14 +90,21 @@ public static class SaerchIcons {
         return bmp;
     }
 
-    // Tray: the S alone, white (dark taskbar) or near-black (light taskbar), with orange tips.
-    public static Bitmap Tray(string key, int size, Color body) {
-        var big = new Bitmap(size * 4, size * 4);
-        using (var g = G(big)) using (var s = GlyphS(key, size * 4 * 0.94f, size * 2f, size * 2f)) PaintS(g, s, body, false);
-        var b = new Bitmap(size, size);
-        using (var g = G(b)) g.DrawImage(big, 0, 0, size, size);
+    // Tray: "*_" in one colour, white on a dark taskbar or dark on a light one.
+    public static Bitmap Tray(int size, Color body) {
+        int k = 8;
+        var big = new Bitmap(size * k, size * k);
+        using (var g = G(big)) {
+            g.ScaleTransform(size * k / 16f, size * k / 16f);  // a 16-unit grid
+            using (var b = new SolidBrush(body)) {
+                Asterisk(g, 6.2f, 6.6f, 4.9f, 2.5f, b);
+                using (var p = Round(new RectangleF(9.6f, 12.2f, 5.9f, 2.5f), 1.2f)) g.FillPath(b, p);
+            }
+        }
+        var bmp = new Bitmap(size, size);
+        using (var g = G(bmp)) g.DrawImage(big, 0, 0, size, size);
         big.Dispose();
-        return b;
+        return bmp;
     }
 
     public static void WriteIco(string path, List<Bitmap> imgs) {
@@ -168,38 +127,39 @@ public static class SaerchIcons {
 }
 '@
 
+$white = [System.Drawing.Color]::White
+$dark = [System.Drawing.Color]::FromArgb(255, 26, 26, 30)
 if ($Apply) {
-    $k = $Apply.ToUpper()
     $app = New-Object 'System.Collections.Generic.List[System.Drawing.Bitmap]'
-    foreach ($s in 16, 20, 24, 32, 40, 48, 64, 128, 256) { $app.Add([SaerchIcons]::App($k, $s)) }
+    foreach ($s in 16, 20, 24, 32, 40, 48, 64, 96, 128, 256) { $app.Add([SaerchIcons]::App($s)) }
     [SaerchIcons]::WriteIco("$PSScriptRoot\src\app.ico", $app)
-    foreach ($t in @(@('light', [System.Drawing.Color]::White), @('dark', [System.Drawing.Color]::FromArgb(255, 23, 23, 26)))) {
+    foreach ($t in @(@('light', $white), @('dark', $dark))) {
         $tray = New-Object 'System.Collections.Generic.List[System.Drawing.Bitmap]'
-        foreach ($s in 16, 20, 24, 32, 40, 48) { $tray.Add([SaerchIcons]::Tray($k, $s, $t[1])) }
+        foreach ($s in 16, 20, 24, 32, 40, 48, 64) { $tray.Add([SaerchIcons]::Tray($s, $t[1])) }
         [SaerchIcons]::WriteIco("$PSScriptRoot\src\tray-$($t[0]).ico", $tray)
     }
-    "Wrote src\app.ico (${k}: $([SaerchIcons]::FaceName($k))), src\tray-light.ico, src\tray-dark.ico"
+    # PNGs for the README and the installer.
+    New-Item -ItemType Directory -Force "$PSScriptRoot\assets" | Out-Null
+    [SaerchIcons]::App(256).Save("$PSScriptRoot\assets\icon-256.png")
+    "Wrote src\app.ico, src\tray-light.ico, src\tray-dark.ico and assets\icon-256.png"
     return
 }
 
 $dir = "$PSScriptRoot\build\icon-preview"
 New-Item -ItemType Directory -Force $dir | Out-Null
-$sheet = New-Object System.Drawing.Bitmap 1240, 640
+$sheet = New-Object System.Drawing.Bitmap 760, 420
 $g = [System.Drawing.Graphics]::FromImage($sheet)
-$g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'
-$g.Clear([System.Drawing.Color]::FromArgb(255, 22, 22, 24))
-$g.FillRectangle((New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 243, 243, 243))), 0, 470, 1240, 170)
-$font = New-Object System.Drawing.Font('Segoe UI', 11)
-$dk = [System.Drawing.Color]::FromArgb(255, 23, 23, 26)
-$x = 24
-foreach ($k in 'F1', 'F2', 'F3', 'F4') {
-    $g.DrawImage([SaerchIcons]::App($k, 256), $x, 24, 256, 256)
-    $g.DrawImage([SaerchIcons]::App($k, 48), $x, 296, 48, 48); $g.DrawImage([SaerchIcons]::App($k, 32), $x + 60, 304, 32, 32); $g.DrawImage([SaerchIcons]::App($k, 24), $x + 104, 308, 24, 24)
-    $tx = $x + 150; foreach ($s in 16, 20, 24) { $g.DrawImage([SaerchIcons]::Tray($k, $s, [System.Drawing.Color]::White), $tx, 312, $s, $s); $tx += $s + 10 }
-    $g.DrawString("$k  $([SaerchIcons]::FaceName($k))", $font, [System.Drawing.Brushes]::White, (New-Object System.Drawing.RectangleF $x, 360, 290, 60))
-    $g.DrawImage([SaerchIcons]::App($k, 48), $x, 500, 48, 48); $g.DrawImage([SaerchIcons]::App($k, 24), $x + 60, 512, 24, 24)
-    $tx = $x + 150; foreach ($s in 16, 20, 24) { $g.DrawImage([SaerchIcons]::Tray($k, $s, $dk), $tx, 512, $s, $s); $tx += $s + 10 }
-    $x += 304
+$g.SmoothingMode = 'AntiAlias'
+$g.Clear([System.Drawing.Color]::FromArgb(255, 32, 32, 32))
+$g.FillRectangle((New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 243, 243, 243))), 380, 0, 380, 420)
+foreach ($half in 0, 1) {
+    $x0 = 24 + $half * 380
+    $g.DrawImage([SaerchIcons]::App(256), $x0, 24, 256, 256)
+    $x = $x0
+    foreach ($s in 64, 48, 32, 24, 16) { $g.DrawImage([SaerchIcons]::App($s), $x, 300, $s, $s); $x += $s + 14 }
+    $x = $x0
+    $col = if ($half -eq 0) { $white } else { $dark }
+    foreach ($s in 48, 32, 24, 20, 16) { $g.DrawImage([SaerchIcons]::Tray($s, $col), $x, 378 - $s / 2, $s, $s); $x += $s + 18 }
 }
 $sheet.Save("$dir\saerch-icons.png")
 "Preview: $dir\saerch-icons.png"

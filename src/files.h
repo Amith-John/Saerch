@@ -168,6 +168,7 @@ struct Filter {
     std::wstring ext;      // ext: value without the dot
     ULONGLONG minSize = 0, maxSize = ~0ULL;
     ULONGLONG after = 0, before = ~0ULL;  // FILETIME ticks
+    std::wstring evDate;   // the same date filter in Everything's syntax ("dm:>=2026-11-25")
     bool any = false;      // a filter was given
 };
 
@@ -249,16 +250,33 @@ inline Filter ParseFilter(const std::wstring& text) {
             SYSTEMTIME lt;
             GetLocalTime(&lt);
             ULONGLONG sinceMidnight = (ULONGLONG)(lt.wHour * 3600 + lt.wMinute * 60 + lt.wSecond) * 10000000ULL;
-            if (val == L"today") f.after = now - sinceMidnight;
-            else if (val == L"yesterday") f.after = now - sinceMidnight - day, f.before = now - sinceMidnight;
-            else if (val == L"week" || val == L"thisweek") f.after = now - 7 * day;
-            else if (val == L"month" || val == L"thismonth") f.after = now - 30 * day;
-            else if (val == L"year" || val == L"thisyear") f.after = now - 365 * day;
+            // Everything wants local calendar dates: "dm:>=YYYY-MM-DD".
+            auto localDate = [](int daysBack) {
+                SYSTEMTIME st;
+                GetLocalTime(&st);
+                FILETIME ft;
+                SystemTimeToFileTime(&st, &ft);
+                ULONGLONG t = (((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - (ULONGLONG)daysBack * 864000000000ULL;
+                ft.dwLowDateTime = (DWORD)t, ft.dwHighDateTime = (DWORD)(t >> 32);
+                FileTimeToSystemTime(&ft, &st);
+                wchar_t b[16];
+                swprintf(b, 16, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+                return std::wstring(b);
+            };
+            if (val == L"today") f.after = now - sinceMidnight, f.evDate = L"dm:today";
+            else if (val == L"yesterday")
+                f.after = now - sinceMidnight - day, f.before = now - sinceMidnight, f.evDate = L"dm:yesterday";
+            else if (val == L"week" || val == L"thisweek") f.after = now - 7 * day, f.evDate = L"dm:>=" + localDate(7);
+            else if (val == L"month" || val == L"thismonth") f.after = now - 30 * day, f.evDate = L"dm:>=" + localDate(30);
+            else if (val == L"year" || val == L"thisyear") f.after = now - 365 * day, f.evDate = L"dm:>=" + localDate(365);
             else {
                 bool gt = val[0] == L'>', lt2 = val[0] == L'<';
                 std::wstring d = (gt || lt2) ? val.substr(1) : val;
                 int y = 0, m = 0, dd = 0;
                 if (swscanf(d.c_str(), L"%d-%d-%d", &y, &m, &dd) == 3) {
+                    wchar_t b[24];
+                    swprintf(b, 24, L"dm:%ls%04d-%02d-%02d", gt ? L">" : lt2 ? L"<" : L"", y, m, dd);
+                    f.evDate = b;
                     SYSTEMTIME st = {};
                     st.wYear = (WORD)y, st.wMonth = (WORD)m, st.wDay = (WORD)dd;
                     FILETIME ft;
@@ -372,13 +390,14 @@ enum : DWORD {
     EV_ITEM_FOLDER = 0x1,
     EV_SORT_DATE_MODIFIED_DESC = 14,
     EV_SORT_NAME_ASC = 1,
-    EV_REPLY_ID = 0x464C,  // our own id for the reply
+    EV_REPLY_BASE = 0x53450000,  // our own reply ids: base + a sequence number (low 16 bits)
 };
 
 inline HWND EverythingWindow() { return FindWindowW(L"EVERYTHING_TASKBAR_NOTIFICATION", nullptr); }
 
-// Translates our filters to Everything's search syntax.
-inline std::wstring EverythingSearch(const Filter& f) {
+// Translates our filters to Everything's search syntax. `hideSystem` leaves out Windows, program
+// folders, AppData and the Recycle Bin; `scope`, when not empty, limits the search to those folders.
+inline std::wstring EverythingSearch(const Filter& f, bool hideSystem = false, const std::vector<std::wstring>& scope = {}) {
     std::wstring s = f.name;
     if (!f.ext.empty()) s += L" ext:" + f.ext;
     if (f.kind == L"folder" || f.kind == L"folders") s += L" folder:";
@@ -394,14 +413,32 @@ inline std::wstring EverythingSearch(const Filter& f) {
     }
     if (f.minSize) s += L" size:>" + std::to_wstring(f.minSize);
     if (f.maxSize != ~0ULL) s += L" size:<" + std::to_wstring(f.maxSize);
+    if (!f.evDate.empty()) s += L" " + f.evDate;
+    if (hideSystem) {
+        wchar_t win[MAX_PATH] = L"C:\\Windows";
+        GetWindowsDirectoryW(win, MAX_PATH);
+        s += L" !\"" + std::wstring(win) + L"\\\"";
+        s += LR"( !\AppData\ !\$Recycle.Bin\ !"\System Volume Information\" !\Windows.old\ !\$WinREAgent\)";
+        s += LR"( !"\Program Files\" !"\Program Files (x86)\" !\ProgramData\ !\node_modules\ !\.git\ !\Config.Msi\)";
+    }
+    if (!scope.empty()) {
+        std::wstring any;
+        for (auto& r : scope) {
+            if (r.empty()) continue;
+            std::wstring p = r;
+            if (p.back() != L'\\') p += L'\\';
+            any += (any.empty() ? L"\"" : L"|\"") + p + L"\"";
+        }
+        if (!any.empty()) s += L" <" + any + L">";
+    }
     return s;
 }
 
-inline bool EverythingQuery(HWND ev, HWND reply, const std::wstring& search, DWORD max, bool newestFirst) {
+inline bool EverythingQuery(HWND ev, HWND reply, const std::wstring& search, DWORD max, bool newestFirst, DWORD replyId) {
     std::vector<BYTE> buf(sizeof(EvQuery2) + (search.size() + 1) * sizeof(wchar_t));
     auto* q = (EvQuery2*)buf.data();
     q->reply_hwnd = (DWORD)(ULONG_PTR)reply;
-    q->reply_copydata_message = EV_REPLY_ID;
+    q->reply_copydata_message = replyId;
     q->search_flags = 0;
     q->offset = 0;
     q->max_results = max;
@@ -418,9 +455,10 @@ struct EvItem {
     ULONGLONG size, mtime;
 };
 
-// Parses the WM_COPYDATA reply.
-inline bool EverythingParse(const COPYDATASTRUCT* cds, std::vector<EvItem>& out) {
-    if (!cds || cds->dwData != EV_REPLY_ID || cds->cbData < sizeof(EvList2)) return false;
+// Parses the WM_COPYDATA reply; `id` is the reply id the query was sent with.
+inline bool EverythingParse(const COPYDATASTRUCT* cds, std::vector<EvItem>& out, DWORD& id) {
+    if (!cds || (cds->dwData & 0xFFFF0000) != EV_REPLY_BASE || cds->cbData < sizeof(EvList2)) return false;
+    id = (DWORD)cds->dwData;
     const BYTE* base = (const BYTE*)cds->lpData;
     const BYTE* endp = base + cds->cbData;
     auto* list = (const EvList2*)base;

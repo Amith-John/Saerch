@@ -1,8 +1,10 @@
+<img src="assets/icon-256.png" width="96" alt="Saerch icon">
+
 # Saerch
 
 (Formerly Dash, and earlier Fast Launcher and Glimpse. The project lives in D:\Saerch.)
 
-A native Windows launcher that looks and works like macOS Spotlight, with a Windows 11 Mica finish. It is one `.exe` (about 0.9 MB) with nothing to install, and it doesn't depend on Windhawk.
+A native Windows launcher that looks and works like macOS Spotlight, with a Windows 11 Mica finish. It is one small `.exe` (about 1 MB), and it doesn't depend on Windhawk. With [Everything](https://www.voidtools.com/) running it finds any file on your PC instantly.
 
 ## Why it's fast
 
@@ -13,7 +15,9 @@ A native Windows launcher that looks and works like macOS Spotlight, with a Wind
 
 ## Using it
 
-Download `Saerch.zip` from the [latest release](https://github.com/Amith-John/Saerch/releases/latest), unzip it anywhere and run `Saerch.exe`. Windows SmartScreen may warn because the app isn't code-signed: choose **More info → Run anyway**, or build it yourself (see Building). It sits in the tray. Press **Alt+Space** to open it.
+Download **`Saerch-Setup.exe`** from the [latest release](https://github.com/Amith-John/Saerch/releases/latest) and run it. It installs for your account only (no admin prompt), adds Saerch to the Start menu, can start it with Windows, and can install Everything for you. Uninstall it from **Settings → Apps** like any other app. Prefer no installer? Download `Saerch.zip`, unzip it anywhere and run `Saerch.exe`.
+
+Windows SmartScreen may warn because the app isn't code-signed: choose **More info → Run anyway**, or build it yourself (see Building). Saerch sits in the tray. Press **Alt+Space** to open it.
 
 | Key | Action |
 | --- | --- |
@@ -23,7 +27,7 @@ Download `Saerch.zip` from the [latest release](https://github.com/Amith-John/Sa
 | Ctrl+↑ / Ctrl+↓ | Jump to the previous / next section |
 | Enter | Open the selected result (for an answer, copy it) |
 | Ctrl+K | Actions for the selected result: run as admin, Quick Look, open with, show in Explorer, copy path, properties… |
-| Ctrl+Y or Shift+Space | Quick Look (needs the free QuickLook app) |
+| Ctrl+Y or Shift+Space | Quick Look with the free QuickLook app, or the built-in preview when it is not running |
 | Ctrl+1 / 2 / 3 / 4 | All / Applications / Files / Actions (or click the round buttons on the bar) |
 | Hold Alt | Show file paths and row numbers |
 | Alt+1 … Alt+9 | Open that row |
@@ -40,7 +44,7 @@ Results are grouped like Spotlight: **Applications** first, then each kind of fi
 
 ### Files
 
-Your Desktop, Documents, Downloads, Pictures, Music, Videos and OneDrive folders are indexed (add more in Settings). If [Everything](https://www.voidtools.com/) is running, its results are used instead. Filters:
+Your Desktop, Documents, Downloads, Pictures, Music, Videos and OneDrive folders are indexed (add more in Settings). If [Everything](https://www.voidtools.com/) is running, its results are used instead: every drive, instantly, newest matches first. By default Windows, Program Files, AppData and the Recycle Bin are left out, and you can limit Everything to your own folders (Settings → Files). Settings → Files shows whether Everything is connected and can start or install it. Filters:
 
 | Filter | Example |
 | --- | --- |
@@ -60,7 +64,7 @@ Select a file result, or a Start menu item that points to a file. Put the cursor
 
 PDFs are drawn page by page with the PDF engine built into Windows. This works offline and needs no PDF app. Word, Excel, PowerPoint, plain text, code, Markdown, HTML and video use the Windows preview handlers from the apps you have installed. These are the same handlers File Explorer's preview pane uses. Anything else, such as images, folders and programs, shows a large thumbnail.
 
-Quick Look (Ctrl+Y or Shift+Space) is still there as the full-window alternative. It needs the free QuickLook app.
+Quick Look (Ctrl+Y or Shift+Space) opens the free QuickLook app as a full-window alternative. When QuickLook is not running, it opens the built-in preview instead.
 
 ### Quick answers
 
@@ -90,13 +94,23 @@ The bar pops in. It fades in while growing from about 96% size. The panel's heig
 
 ## Settings
 
-Right-click the tray icon and choose **Settings…**, or type `preferences` (Ctrl+4) in the bar. You can change the shortcut, start with Windows, theme, the Mica background, animations, web search engine, file search and extra folders, Everything, and online answers. Changes apply at once.
+Right-click the tray icon and choose **Settings…**, open **Saerch Settings** from the Start menu, or type `preferences` (Ctrl+4) in the bar. Changes apply at once.
+
+- **General:** the shortcut, start with Windows, remember the last search, which screen the bar opens on.
+- **Appearance:** System, Light or Dark theme; accent colour (Windows' own or eight presets); Mica background and tint strength; animations; bar width, number of rows shown, position, the category buttons, always showing file paths.
+- **Search:** web search engine; which result types appear (calculator and currency, world clock and dates, Windows Settings pages, commands, the web row); online answers; learning from what you open, and resetting it.
+- **Files:** file search and extra folders; Everything status, scope and hiding system files; rescanning.
+- **About:** version, check for updates, the project page, your data folder, and resetting all settings.
+
+`Saerch.exe --settings` opens Settings directly; `--quit` closes a running copy.
 
 Everything is stored in `%APPDATA%\Saerch`: `settings.ini`, `learned.tsv` (what you pick for each search), `reminders.tsv`, `notes.md` and `rates.json`.
 
 ## Building
 
 On Windows, install the compiler once with `winget install BrechtSanders.WinLibs.POSIX.UCRT` and run `.\build.ps1`. On Linux or MSYS2, run `./build.sh`. The output is `build/Saerch.exe`.
+
+To make the installer, also install Inno Setup (`winget install JRSoftware.InnoSetup`) and run `.\make-installer.ps1`. It builds `build\installer\Saerch-Setup.exe` and the portable `build\Saerch.zip`. `.\make-icons.ps1` previews the icons; `-Apply` writes them to `src\`.
 
 ## Licence
 
