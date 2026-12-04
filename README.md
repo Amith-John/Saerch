@@ -16,7 +16,7 @@ A native Windows launcher that looks and works like macOS Spotlight, with a Wind
 
 Download **`Saerch-Setup.exe`** from the [latest release](https://github.com/Amith-John/Saerch/releases/latest) and run it. It installs for your account only (no admin prompt), adds Saerch to the Start menu, can start it with Windows, and can install Everything for you. Uninstall it from **Settings → Apps** like any other app. Prefer no installer? Download `Saerch.zip`, unzip it anywhere and run `Saerch.exe`.
 
-Windows SmartScreen may warn because the app isn't code-signed: choose **More info → Run anyway**, or build it yourself (see Building). Saerch sits in the tray. Press **Alt+Space** to open it.
+Windows SmartScreen may warn because the app isn't code-signed: choose **More info → Run anyway**, or build it yourself (see Building). Saerch sits in the tray. Press **Alt+Space** to open it, or tap **Left Ctrl** twice (both can be changed in Settings; a key written twice, like `Ctrl+Ctrl`, is a double-tap shortcut).
 
 | Key | Action |
 | --- | --- |

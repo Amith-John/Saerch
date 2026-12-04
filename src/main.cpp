@@ -78,7 +78,8 @@ enum : UINT {
     WM_APP_SHOW,
     WM_APP_LAUNCH,
     WM_APP_FOLDERCHANGED,
-    WM_APP_SETTINGS,  // "Saerch.exe --settings" while it is already running
+    WM_APP_SETTINGS,   // "Saerch.exe --settings" while it is already running
+    WM_APP_DOUBLETAP,  // the double-tap shortcut fired: show the bar, or hide it if it is open
 };
 enum { HOTKEY_ID = 1, TIMER_CARET = 1, TIMER_ANIM = 2, TIMER_REINDEX = 3, TIMER_CTRL = 4 };
 enum { TRAY_OPEN = 100, TRAY_STARTUP, TRAY_REINDEX, TRAY_SETTINGS, TRAY_EXIT };
@@ -243,6 +244,11 @@ struct Config {
     UINT hotMods = MOD_ALT;
     UINT hotVk = VK_SPACE;
     std::wstring hotkeyText = L"Alt+Space";
+    // A double tap of one key opens the bar too ("Ctrl+Ctrl"): the key is tapped twice with
+    // nothing typed in between. VK_CONTROL/VK_MENU/VK_SHIFT mean either of the pair.
+    bool dtHot = false;
+    UINT dtVk = 0;
+    int dtMs = 400;  // longest gap between the two taps
     int webEngine = 0;  // index into kEngines
     ThemePref theme = ThemePref::System;
     bool blur = true;
@@ -301,15 +307,57 @@ static const Engine kEngines[] = {
     {L"Wikipedia", L"w:", L"https://en.wikipedia.org/w/index.php?search="},
 };
 
-static bool ParseHotkey(const std::wstring& text, UINT& mods, UINT& vk) {
+// A single key name as a virtual-key code ("ctrl", "space", "f8", "leftctrl"), or 0.
+static UINT KeyToken(const std::wstring& part) {
+    if (part == L"alt" || part == L"menu") return VK_MENU;
+    if (part == L"ctrl" || part == L"control") return VK_CONTROL;
+    if (part == L"shift") return VK_SHIFT;
+    if (part == L"win" || part == L"windows") return VK_LWIN;
+    if (part == L"leftctrl" || part == L"lctrl") return VK_LCONTROL;
+    if (part == L"rightctrl" || part == L"rctrl") return VK_RCONTROL;
+    if (part == L"leftalt" || part == L"lalt") return VK_LMENU;
+    if (part == L"rightalt" || part == L"ralt") return VK_RMENU;
+    if (part == L"leftshift" || part == L"lshift") return VK_LSHIFT;
+    if (part == L"rightshift" || part == L"rshift") return VK_RSHIFT;
+    if (part == L"leftwin" || part == L"lwin") return VK_LWIN;
+    if (part == L"rightwin" || part == L"rwin") return VK_RWIN;
+    if (part == L"space") return VK_SPACE;
+    if (part == L"tab") return VK_TAB;
+    if (part == L"esc" || part == L"escape") return VK_ESCAPE;
+    if (part == L"caps" || part == L"capslock") return VK_CAPITAL;
+    if (part.size() == 1 && iswalnum(part[0])) return (UINT)towupper(part[0]);
+    if (part.size() >= 2 && part[0] == L'f') {
+        int n = _wtoi(part.c_str() + 1);
+        if (n >= 1 && n <= 24) return VK_F1 + n - 1;
+    }
+    return 0;
+}
+
+// "Alt+Space", "Ctrl+Shift+K"... A key written twice ("Ctrl+Ctrl", "F8+F8", "LeftCtrl+LeftCtrl")
+// is a double-tap shortcut: tap that key twice in quick succession to open the bar. A double tap
+// is reported through dtVk and carries no modifiers of its own.
+static bool ParseHotkey(const std::wstring& text, UINT& mods, UINT& vk, UINT* dtVk = nullptr) {
     mods = 0;
     vk = 0;
+    if (dtVk) *dtVk = 0;
     std::wstring t = Fold(text);
+    std::vector<std::wstring> parts;
     size_t start = 0;
     while (start <= t.size()) {
         size_t plus = t.find(L'+', start);
-        std::wstring part = Trim(t.substr(start, plus == std::wstring::npos ? std::wstring::npos : plus - start));
-        if (part == L"alt") mods |= MOD_ALT;
+        parts.push_back(Trim(t.substr(start, plus == std::wstring::npos ? std::wstring::npos : plus - start)));
+        if (plus == std::wstring::npos) break;
+        start = plus + 1;
+    }
+    if (dtVk && parts.size() == 2 && !parts[0].empty() && parts[0] == parts[1]) {
+        UINT k = KeyToken(parts[0]);
+        if (k) {
+            *dtVk = k;
+            return true;
+        }
+    }
+    for (auto& part : parts) {
+        if (part == L"alt" || part == L"menu") mods |= MOD_ALT;
         else if (part == L"ctrl" || part == L"control") mods |= MOD_CONTROL;
         else if (part == L"shift") mods |= MOD_SHIFT;
         else if (part == L"win" || part == L"windows") mods |= MOD_WIN;
@@ -317,8 +365,6 @@ static bool ParseHotkey(const std::wstring& text, UINT& mods, UINT& vk) {
         else if (part.size() == 1 && iswalnum(part[0])) vk = (UINT)towupper(part[0]);
         else if (part.size() >= 2 && part[0] == L'f' && iswdigit(part[1])) vk = VK_F1 + _wtoi(part.c_str() + 1) - 1;
         else if (!part.empty()) return false;
-        if (plus == std::wstring::npos) break;
-        start = plus + 1;
     }
     return vk != 0;
 }
@@ -337,8 +383,14 @@ static void LoadConfig() {
             "; Saerch settings. Save this file and Saerch picks up the change\r\n"
             "; the next time it opens.\r\n"
             "[Launcher]\r\n"
-            "; Examples: Alt+Space, Ctrl+Space, Win+Space, Ctrl+Shift+K\r\n"
+            "; Examples: Alt+Space, Ctrl+Space, Win+Space, Ctrl+Shift+K.\r\n"
+            "; A key written twice is a double tap: Ctrl+Ctrl, LeftCtrl+LeftCtrl, Alt+Alt, F8+F8\r\n"
             "Hotkey=Alt+Space\r\n"
+            "; A double-tap shortcut that also opens Saerch (Ctrl, LeftCtrl, Alt, Shift, F8...).\r\n"
+            "; Leave it empty for none. A normal Hotkey and a DoubleTap can both be set.\r\n"
+            "DoubleTap=\r\n"
+            "; Longest gap between the two taps, in milliseconds (150-900)\r\n"
+            "DoubleTapMs=400\r\n"
             "; Google, Bing, DuckDuckGo, YouTube or Wikipedia\r\n"
             "WebEngine=Google\r\n"
             "; System, Light or Dark\r\n"
@@ -386,11 +438,30 @@ static void LoadConfig() {
     }
     Config c;
     c.hotkeyText = IniGet(L"Hotkey", L"Alt+Space");
-    if (!ParseHotkey(c.hotkeyText, c.hotMods, c.hotVk)) {
+    UINT dt = 0;
+    if (!ParseHotkey(c.hotkeyText, c.hotMods, c.hotVk, &dt)) {
         c.hotMods = MOD_ALT;
         c.hotVk = VK_SPACE;
         c.hotkeyText = L"Alt+Space";
     }
+    if (dt) {  // "Ctrl+Ctrl" and the like: the shortcut is a double tap
+        c.dtHot = true;
+        c.dtVk = dt;
+    }
+    // A double-tap key of its own, so a normal shortcut can be kept alongside it.
+    {
+        std::wstring d = IniGet(L"DoubleTap", L"");
+        std::wstring fd = Fold(d);
+        if (!d.empty() && fd != L"none" && fd != L"off" && fd != L"0") {
+            UINT m2 = 0, v2 = 0, d2 = 0;
+            if (ParseHotkey(d + L"+" + d, m2, v2, &d2) && d2) {
+                c.dtHot = true;
+                c.dtVk = d2;
+                c.hotkeyText = d + L"+" + d;
+            }
+        }
+    }
+    c.dtMs = std::clamp(_wtoi(IniGet(L"DoubleTapMs", L"400").c_str()), 150, 900);
     std::wstring eng = Fold(IniGet(L"WebEngine", L"Google"));
     for (int i = 0; i < (int)ARRAYSIZE(kEngines); i++)
         if (Fold(kEngines[i].name) == eng) c.webEngine = i;
@@ -2659,6 +2730,24 @@ static void Toast(const std::wstring& s) {
     Invalidate();
 }
 
+static void SetRegisterHotkey();  // defined with the Settings window; also manages the double tap
+
+// Brings the bar to the front with the keyboard. SetForegroundWindow alone is refused while another
+// app owns the foreground and this process did not just come from a registered hotkey, so share the
+// foreground thread's input queue for the duration of the call.
+static void TakeForeground(HWND h) {
+    if (GetForegroundWindow() == h) return;
+    SetForegroundWindow(h);
+    if (GetForegroundWindow() == h) return;
+    HWND fgWin = GetForegroundWindow();
+    DWORD fgThread = fgWin ? GetWindowThreadProcessId(fgWin, nullptr) : 0;
+    DWORD me = GetCurrentThreadId();
+    bool attached = fgThread && fgThread != me && AttachThreadInput(me, fgThread, TRUE);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    if (attached) AttachThreadInput(me, fgThread, FALSE);
+}
+
 static void HideLauncher() {
     if (!g_visible) return;
     g_visible = false;  // first, so closing the preview doesn't animate
@@ -2675,9 +2764,8 @@ static void HideLauncher() {
 
 static void ShowLauncher() {
     if (IniChanged()) {
-        UnregisterHotKey(g_hwnd, HOTKEY_ID);
         LoadConfig();
-        RegisterHotKey(g_hwnd, HOTKEY_ID, g_cfg.hotMods | MOD_NOREPEAT, g_cfg.hotVk);
+        SetRegisterHotkey();
     }
     POINT pt = {0, 0};  // (0,0) is always on the primary monitor
     if (g_cfg.monitor == 0) GetCursorPos(&pt);
@@ -2752,8 +2840,9 @@ static void ShowLauncher() {
     g_shownAt = NowSec();
     Render();  // draw before showing so the first frame is complete
     ShowWindow(g_hwnd, SW_SHOW);
-    // The hotkey gives this process the right to take focus.
-    SetForegroundWindow(g_hwnd);
+    // A registered hotkey gives this process the right to take focus; a double tap comes from a
+    // keyboard hook and does not, so fall back to borrowing the foreground thread's input queue.
+    TakeForeground(g_hwnd);
     SetFocus(g_hwnd);
     SetTimer(g_hwnd, TIMER_CARET, GetCaretBlinkTime(), nullptr);
     if (g_cfg.animations) SetTimer(g_hwnd, TIMER_ANIM, 8, nullptr);
@@ -4560,6 +4649,8 @@ static IDWriteTextFormat *g_sfTitle = nullptr, *g_sfHead = nullptr, *g_sfLabel =
                          *g_sfCenter = nullptr, *g_sfIcon = nullptr, *g_sfNav = nullptr, *g_sfBig = nullptr,
                          *g_sfWrap = nullptr;
 static bool g_setRecording = false;  // capturing a new shortcut
+static DWORD g_recVk = 0;            // the key pressed last while recording (a second press is a double tap)
+static DWORD g_recAt = 0;            // when it was pressed
 static std::wstring g_setNote;       // one-line message under the shortcut ("In use by another app")
 static float g_setScroll = 0, g_setMaxScroll = 0;
 static int g_setPage = 0;            // 0 General, 1 Appearance, 2 Search, 3 Files, 4 About
@@ -4890,9 +4981,9 @@ static void SetPaint() {
     auto pad = [&](float h) { y += h; };
 
     if (g_setPage == 0) {  // ---- General ----
-        row(0xE765, L"Shortcut", g_setNote.empty() ? L"Opens Saerch from anywhere. Click to change it" : g_setNote,
+        row(0xE765, L"Shortcut", g_setNote.empty() ? L"Opens Saerch from anywhere. Click, then press a shortcut, or one key twice (Ctrl Ctrl)" : g_setNote,
             [&](const D2D1_RECT_F& r) {
-                std::wstring label = g_setRecording ? L"Press keys…  (Esc cancels)" : g_cfg.hotkeyText;
+                std::wstring label = g_setRecording ? L"Press a shortcut, or one key twice…  (Esc cancels)" : g_cfg.hotkeyText;
                 float w = std::max(150.f, SWidth(label, g_sfCenter) + 32), cy = (r.top + r.bottom) / 2;
                 D2D1_RECT_F b = D2D1::RectF(r.right - 20 - w, cy - 16, r.right - 20, cy + 16);
                 SFill(b, hot(b, true) ? ctrlHot : ctrl, 6);
@@ -5111,12 +5202,62 @@ static void SetPaint() {
     }
 }
 
+// ---- Double-tap shortcut ----------------------------------------------------------------------
+// A lone modifier never reaches RegisterHotKey, so a double tap is watched with a low-level
+// keyboard hook. Nothing is swallowed: every key still reaches the app being typed in, and a tap
+// only counts when no other key was pressed in between, so Ctrl+C then Ctrl+V never opens the bar.
+static HHOOK g_dtHook = nullptr;
+static DWORD g_dtFirst = 0;     // tick of the first tap
+static bool g_dtArmed = false;  // a first tap is waiting for its second
+static bool g_dtDirty = false;  // another key was pressed since that first tap
+
+static bool DtIsTarget(DWORD vk) {
+    if (!g_cfg.dtHot) return false;
+    switch (g_cfg.dtVk) {
+        case VK_CONTROL: return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL;
+        case VK_MENU: return vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU;
+        case VK_SHIFT: return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
+        default: return vk == (DWORD)g_cfg.dtVk;
+    }
+}
+
+static LRESULT CALLBACK DtProc(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && g_cfg.dtHot && !g_setRecording) {
+        const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
+        if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+            if (DtIsTarget(k->vkCode)) {
+                DWORD now = GetTickCount();
+                bool second = g_dtArmed && !g_dtDirty && now - g_dtFirst <= (DWORD)g_cfg.dtMs;
+                g_dtArmed = !second;
+                g_dtFirst = now;
+                g_dtDirty = false;
+                if (second) PostMessageW(g_hwnd, WM_APP_DOUBLETAP, 0, 0);
+            } else if (g_dtArmed) {
+                g_dtDirty = true;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static void DtInstall(bool want) {
+    if (want && !g_dtHook) {
+        g_dtHook = SetWindowsHookExW(WH_KEYBOARD_LL, DtProc, GetModuleHandleW(nullptr), 0);
+    } else if (!want && g_dtHook) {
+        UnhookWindowsHookEx(g_dtHook);
+        g_dtHook = nullptr;
+    }
+    g_dtArmed = false;
+    g_dtDirty = false;
+}
+
 static void SetRegisterHotkey() {
     UnregisterHotKey(g_hwnd, HOTKEY_ID);
-    if (!RegisterHotKey(g_hwnd, HOTKEY_ID, g_cfg.hotMods | MOD_NOREPEAT, g_cfg.hotVk))
+    g_setNote.clear();
+    if (g_cfg.hotVk && !RegisterHotKey(g_hwnd, HOTKEY_ID, g_cfg.hotMods | MOD_NOREPEAT, g_cfg.hotVk))
         g_setNote = g_cfg.hotkeyText + L" is used by another app; pick another";
-    else
-        g_setNote.clear();
+    DtInstall(g_cfg.dtHot);
+    if (g_cfg.dtHot && !g_dtHook) g_setNote = L"The double-tap shortcut could not start; pick another";
     swprintf(g_nid.szTip, ARRAYSIZE(g_nid.szTip), L"Saerch (%ls)", g_cfg.hotkeyText.c_str());
     g_nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
@@ -5180,8 +5321,13 @@ static void SetClick(float x, float y) {
             break;
         case S_HOTKEY:
             g_setRecording = !g_setRecording;
-            if (g_setRecording) UnregisterHotKey(g_hwnd, HOTKEY_ID);  // so the current shortcut can be pressed
-            else SetRegisterHotkey();
+            if (g_setRecording) {
+                UnregisterHotKey(g_hwnd, HOTKEY_ID);  // so the current shortcut can be pressed
+                DtInstall(false);                     // and a double tap doesn't fire while recording
+                g_recVk = 0;
+            } else {
+                SetRegisterHotkey();
+            }
             break;
         case S_STARTUP: SetStartup(!StartupEnabled()); break;
         case S_KEEP: flip(L"RememberSearch", g_cfg.keepQuery); break;
@@ -5251,15 +5397,58 @@ static void SetClick(float x, float y) {
     InvalidateRect(g_setHwnd, nullptr, FALSE);
 }
 
+// A key's name for the settings file ("Ctrl", "LeftCtrl", "F8", "Space"...), or empty when the key
+// cannot be named.
+static std::wstring KeyNameFor(WPARAM vk) {
+    switch (vk) {
+        case VK_CONTROL: return L"Ctrl";
+        case VK_LCONTROL: return L"LeftCtrl";
+        case VK_RCONTROL: return L"RightCtrl";
+        case VK_MENU: return L"Alt";
+        case VK_LMENU: return L"LeftAlt";
+        case VK_RMENU: return L"RightAlt";
+        case VK_SHIFT: return L"Shift";
+        case VK_LSHIFT: return L"LeftShift";
+        case VK_RSHIFT: return L"RightShift";
+        case VK_LWIN: return L"LeftWin";
+        case VK_RWIN: return L"RightWin";
+        case VK_SPACE: return L"Space";
+        case VK_TAB: return L"Tab";
+        case VK_CAPITAL: return L"CapsLock";
+        case VK_ESCAPE: return L"Escape";
+        default: break;
+    }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::wstring(1, (wchar_t)vk);
+    if (vk >= VK_F1 && vk <= VK_F24) return L"F" + std::to_wstring(vk - VK_F1 + 1);
+    return L"";
+}
+
 // Turns a key press into a shortcut while recording. Returns true when handled.
 static bool SetRecordKey(WPARAM vk) {
     if (!g_setRecording) return false;
     if (vk == VK_ESCAPE) {
         g_setRecording = false;
+        g_recVk = 0;
         SetRegisterHotkey();
         InvalidateRect(g_setHwnd, nullptr, FALSE);
         return true;
     }
+    // The same key twice in a row is a double-tap shortcut: "Ctrl+Ctrl", "F8+F8", "Space+Space".
+    DWORD now = GetTickCount();
+    if (g_recVk && g_recVk == (DWORD)vk && now - g_recAt <= 500) {
+        std::wstring name = KeyNameFor(vk);
+        if (!name.empty()) {
+            g_recVk = 0;
+            g_setRecording = false;
+            SetIni(L"Hotkey", name + L"+" + name);
+            if (!IniGet(L"DoubleTap", L"").empty()) SetIni(L"DoubleTap", L"");  // the tap is the Hotkey now
+            SetRegisterHotkey();
+            InvalidateRect(g_setHwnd, nullptr, FALSE);
+            return true;
+        }
+    }
+    g_recVk = (DWORD)vk;
+    g_recAt = now;
     if (vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN) return true;
     std::wstring key;
     if (vk == VK_SPACE) key = L"Space";
@@ -5507,6 +5696,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_APP_SHOW:
             ShowLauncher();
+            return 0;
+        case WM_APP_DOUBLETAP:
+            // Toggle outright: a double tap in another app is a request to open the bar, and a
+            // second one while it is open is a request to put it away.
+            if (g_visible) HideLauncher();
+            else ShowLauncher();
             return 0;
         case WM_ACTIVATE:
             // Focus moving into the preview pane (or a previewer inside it) keeps the bar open.
@@ -5870,7 +6065,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     ChangeWindowMessageFilterEx(g_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_hwnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
 
-    if (!RegisterHotKey(g_hwnd, HOTKEY_ID, g_cfg.hotMods | MOD_NOREPEAT, g_cfg.hotVk)) {
+    // One of the two ways in: a normal shortcut (RegisterHotKey) and/or a double tap of one key.
+    bool comboOk = g_cfg.hotVk == 0 || RegisterHotKey(g_hwnd, HOTKEY_ID, g_cfg.hotMods | MOD_NOREPEAT, g_cfg.hotVk);
+    DtInstall(g_cfg.dtHot);
+    if (!comboOk) {
         std::wstring m = L"The shortcut " + g_cfg.hotkeyText +
                          L" is already used by another program.\n\nChoose another one in Settings (tray icon "
                          L"> Settings), then reopen Saerch.";
