@@ -5210,6 +5210,7 @@ static HHOOK g_dtHook = nullptr;
 static DWORD g_dtFirst = 0;     // tick of the first tap
 static bool g_dtArmed = false;  // a first tap is waiting for its second
 static bool g_dtDirty = false;  // another key was pressed since that first tap
+static bool g_dtDown[256] = {}; // keys held right now: a held key repeats KEYDOWN with no KEYUP
 
 static bool DtIsTarget(DWORD vk) {
     if (!g_cfg.dtHot) return false;
@@ -5224,16 +5225,26 @@ static bool DtIsTarget(DWORD vk) {
 static LRESULT CALLBACK DtProc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION && g_cfg.dtHot && !g_setRecording) {
         const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
-        if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
-            if (DtIsTarget(k->vkCode)) {
-                DWORD now = GetTickCount();
-                bool second = g_dtArmed && !g_dtDirty && now - g_dtFirst <= (DWORD)g_cfg.dtMs;
-                g_dtArmed = !second;
-                g_dtFirst = now;
-                g_dtDirty = false;
-                if (second) PostMessageW(g_hwnd, WM_APP_DOUBLETAP, 0, 0);
-            } else if (g_dtArmed) {
-                g_dtDirty = true;
+        const DWORD vk = k->vkCode;
+        if (wp == WM_KEYUP || wp == WM_SYSKEYUP) {
+            if (vk < 256) g_dtDown[vk] = false;
+        } else if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) {
+            // A held key keeps sending KEYDOWN with no KEYUP between them (keyboard auto-repeat,
+            // about 31 per second). That is one press, not a stream of taps, so a KEYDOWN only
+            // counts once it follows a real release.
+            const bool repeat = vk < 256 && g_dtDown[vk];
+            if (vk < 256) g_dtDown[vk] = true;
+            if (!repeat) {
+                if (DtIsTarget(vk)) {
+                    DWORD now = GetTickCount();
+                    bool second = g_dtArmed && !g_dtDirty && now - g_dtFirst <= (DWORD)g_cfg.dtMs;
+                    g_dtArmed = !second;
+                    g_dtFirst = now;
+                    g_dtDirty = false;
+                    if (second) PostMessageW(g_hwnd, WM_APP_DOUBLETAP, 0, 0);
+                } else if (g_dtArmed) {
+                    g_dtDirty = true;
+                }
             }
         }
     }
@@ -5249,6 +5260,7 @@ static void DtInstall(bool want) {
     }
     g_dtArmed = false;
     g_dtDirty = false;
+    ZeroMemory(g_dtDown, sizeof(g_dtDown));
 }
 
 static void SetRegisterHotkey() {
@@ -5553,6 +5565,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
+            // A held key auto-repeats: bit 30 says the key was already down, so this KEYDOWN repeats
+            // one press rather than being a second press. Recording needs a real release in between.
+            if (g_setRecording && (lp & (1 << 30))) return 0;
             if (SetRecordKey(wp)) return 0;
             if (wp == VK_ESCAPE) {
                 DestroyWindow(hwnd);
