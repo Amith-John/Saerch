@@ -58,6 +58,7 @@
 #include "pdfrender.h"
 #include "clipboard.h"
 #include "winlist.h"
+#include "bookmarks.h"
 
 // ---------------------------------------------------------------------------------------------
 // Constants and small helpers
@@ -274,6 +275,7 @@ struct Config {
     // Clipboard history: 0 off, 1 30 minutes, 2 8 hours, 3 7 days (Clip::RetentionSecs)
     int clipKeep = 2;
     bool windows = true;        // open windows in results (switch to them)
+    bool bookmarks = true;      // Chrome, Edge and Brave bookmarks in results
 };
 
 struct AccentDef {
@@ -384,6 +386,8 @@ static void LoadConfig() {
             "Commands=1\r\n"
             "WebRow=1\r\n"
             "OpenWindows=1\r\n"
+            "; Bookmarks from Chrome, Edge and Brave (read from their Bookmarks files on this PC)\r\n"
+            "Bookmarks=1\r\n"
             "; Clipboard history (Ctrl+5): Off, 30min, 8h or 7days. Private copies (password managers) are skipped\r\n"
             "ClipboardHistory=8h\r\n";
         HANDLE f = CreateFileW(g_iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
@@ -445,6 +449,7 @@ static void LoadConfig() {
     c.commands = flag(L"Commands", true);
     c.webRow = flag(L"WebRow", true);
     c.windows = flag(L"OpenWindows", true);
+    c.bookmarks = flag(L"Bookmarks", true);
     c.evScope = Fold(IniGet(L"EverythingScope", L"PC")) == L"folders" ? 1 : 0;
     c.evHideSystem = flag(L"EverythingHideSystem", true);
     {
@@ -810,7 +815,7 @@ static WordIndex MakeWordIndex(const std::wstring& text) {
 // Results
 // ---------------------------------------------------------------------------------------------
 
-enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action, Clip, Window };
+enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action, Clip, Window, Bookmark };
 
 struct Result {
     Kind kind = Kind::App;
@@ -861,6 +866,21 @@ struct OpenWin {
 static std::vector<OpenWin> g_windows;
 static std::atomic<bool> g_winListing{false};
 enum : UINT { WM_APP_WINDOWS = WM_APP + 46 };
+// ---- Bookmarks state --------------------------------------------------------------------------
+struct BmEntry {
+    Bookmarks::Item it;
+    WordIndex title;
+    std::wstring host;  // folded, "github.com"
+};
+struct BmLoad {
+    std::wstring stamp;
+    std::vector<BmEntry> items;
+};
+static std::vector<BmEntry> g_bookmarks;
+static std::wstring g_bmStamp;          // which files (and versions) g_bookmarks came from
+static std::atomic<bool> g_bmLoading{false};
+static double g_bmCheckedAt = -1e9;
+enum : UINT { WM_APP_BOOKMARKS = WM_APP + 47 };
 static void StartFileIndex();
 static void AskEverything(const std::wstring& search, bool newestFirst);
 static void CollectBrowse();
@@ -1374,6 +1394,32 @@ static void CollectResults() {
             g_results.push_back(std::move(r));
         }
     }
+    // Browser bookmarks: a good match on the title or the site ("github", "docs.google").
+    if (g_cfg.bookmarks && q.size() >= 2) {
+        bool oneWord = tokens.size() == 1;
+        for (auto& b : g_bookmarks) {
+            Match m = MatchText(q, tokens, b.title.folded, b.title.starts, b.title.acronym);
+            int score = m.score;
+            if (oneWord && score < 650) {
+                size_t at = b.host.find(q);
+                if (at == 0) score = 700;
+                else if (at != std::wstring::npos && b.host[at - 1] == L'.') score = 650;
+            }
+            if (score < 600) continue;
+            Result r;
+            r.kind = Kind::Bookmark;
+            r.glyph = 0xE734;
+            r.title = b.it.title.empty() ? b.it.url : b.it.title;
+            r.subtitle = Bookmarks::Host(b.it.url);
+            r.detail = b.it.url;
+            r.target = b.it.url;
+            r.copyText = b.it.url;
+            r.key = L"bm:" + b.it.url;
+            if (score == m.score) r.hl = std::move(m.positions);
+            r.score = score - 120 + LearnBonus(q, r.key);
+            g_results.push_back(std::move(r));
+        }
+    }
     // One letter is too vague for files, except when the Files category asks for files only.
     if (g_cfg.files && (q.size() >= 2 || g_category == 2)) CollectFiles(ff, q, g_results);
     CollectActions(raw, g_results);  // timer, reminder, note, email
@@ -1443,6 +1489,13 @@ static void GroupResults() {
         for (int k = 0; k < (int)idx.size() && k < (focused ? 60 : 4); k++) take(idx[k], k == 0 ? L"Open Windows" : L"");
     }
     section([](const Result& r) { return r.kind == Kind::Action; }, L"Actions", 6);
+    {  // bookmarks, best match first
+        std::vector<int> idx;
+        for (int i = 0; i < (int)in.size(); i++)
+            if (!used[i] && in[i].kind == Kind::Bookmark) idx.push_back(i);
+        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return in[a].score > in[b].score; });
+        for (int k = 0; k < (int)idx.size() && k < (focused ? 60 : 4); k++) take(idx[k], k == 0 ? L"Bookmarks" : L"");
+    }
     // Each file kind gets its own section, ordered by its best match.
     std::vector<std::pair<std::wstring, int>> kinds;  // group, best score
     for (int i = 0; i < (int)in.size(); i++) {
@@ -2753,6 +2806,32 @@ static void ClipPruneAndSave() {
     if (g_clip.Dirty()) g_clip.Save(ClipPath());
 }
 
+// Re-reads browser bookmarks on a worker thread when their files changed (checked at most every
+// 30 seconds, when the bar opens). The result arrives as WM_APP_BOOKMARKS.
+static void StartBookmarks(bool force) {
+    if (!g_cfg.bookmarks || (!force && NowSec() - g_bmCheckedAt < 30) || g_bmLoading.exchange(true)) return;
+    g_bmCheckedAt = NowSec();
+    std::wstring last = g_bmStamp;
+    std::thread([last] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        auto src = Bookmarks::FindSources();
+        std::wstring stamp = Bookmarks::Stamp(src);
+        BmLoad* load = nullptr;  // null = nothing changed
+        if (stamp != last) {
+            load = new BmLoad;
+            load->stamp = stamp;
+            for (auto& it : Bookmarks::Load(src)) {
+                BmEntry e;
+                e.title = MakeWordIndex(it.title);
+                e.host = Fold(Bookmarks::Host(it.url));
+                e.it = std::move(it);
+                load->items.push_back(std::move(e));
+            }
+        }
+        if (!PostMessageW(g_hwnd, WM_APP_BOOKMARKS, 0, (LPARAM)load)) delete load;
+    }).detach();
+}
+
 // Lists the open windows on a worker thread; the list arrives as WM_APP_WINDOWS.
 static void StartWindowList() {
     if (!g_cfg.windows || g_winListing.exchange(true)) return;
@@ -2863,6 +2942,7 @@ static void ShowLauncher() {
     if (g_cfg.files && NowSec() - g_fileIndexAt > 900) StartFileIndex();
     ClipPruneAndSave();
     StartWindowList();
+    StartBookmarks(false);
 }
 
 static void RunCommand(const std::wstring& id) {
@@ -2962,6 +3042,7 @@ static void DoLaunch(LaunchJob* job) {
         case Kind::Web:
         case Kind::Url:
         case Kind::Answer:
+        case Kind::Bookmark:
             ShellExecuteW(nullptr, L"open", r.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case Kind::File: {
@@ -3088,6 +3169,11 @@ static std::vector<Action> BuildActions(const Result& r) {
             a.push_back({ActId::Open, r.kind == Kind::Url ? L"Open in browser" : L"Search the web", {L"↵"}, 0xE774});
             a.push_back({ActId::CopyUrl, L"Copy link", {}, 0xE71B});
             a.push_back({ActId::CopyName, L"Copy text", {L"Ctrl", L"C"}, 0xE8C8});
+            break;
+        case Kind::Bookmark:
+            a.push_back({ActId::Open, L"Open in browser", {L"↵"}, 0xE774});
+            a.push_back({ActId::CopyUrl, L"Copy link", {L"Ctrl", L"C"}, 0xE71B});
+            a.push_back({ActId::CopyName, L"Copy title", {}, 0xE8C8});
             break;
         case Kind::Window:
             a.push_back({ActId::Open, L"Switch to window", {L"↵"}, 0xE737});
@@ -4753,7 +4839,7 @@ enum SetId { S_NONE, S_NAV, S_HOTKEY, S_STARTUP, S_KEEP, S_MONITOR, S_THEME, S_A
              S_WIDTH, S_ROWS_DOWN, S_ROWS_UP, S_POSITION, S_CHIPS, S_PATHS, S_ENGINE, S_CALC, S_CLOCK, S_SETPAGES,
              S_COMMANDS, S_WEBROW, S_ONLINE, S_LEARN, S_LEARN_RESET, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
              S_EVERYTHING, S_EV_GET, S_EV_SCOPE, S_EV_HIDE, S_RESCAN, S_NOTES, S_DATA, S_UPDATE, S_UPDATE_GET,
-             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS };
+             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS, S_BOOKMARKS };
 struct SetHit {
     D2D1_RECT_F r;
     SetId id;
@@ -5170,6 +5256,9 @@ static void SetPaint() {
         row(0xE713, L"Windows Settings pages", L"Bluetooth, Display, Wi-Fi…", toggle(S_SETPAGES, g_cfg.settingsPages));
         row(0xE7E8, L"Commands", L"Lock, sleep, restart, empty Recycle Bin…", toggle(S_COMMANDS, g_cfg.commands));
         row(0xE737, L"Open windows", L"Type a window's title or program to switch to it", toggle(S_WINDOWS, g_cfg.windows));
+        row(0xE734, L"Browser bookmarks", g_bookmarks.empty() ? L"Chrome, Edge and Brave bookmarks on this PC"
+                                                              : std::to_wstring(g_bookmarks.size()) + L" bookmarks from Chrome, Edge and Brave",
+            toggle(S_BOOKMARKS, g_cfg.bookmarks));
         row(0xE721, L"Search the web row", L"The last row, which searches the web for your text", toggle(S_WEBROW, g_cfg.webRow));
         row(0xE82D, L"Online answers", L"Definitions, Wikipedia and exchange rates (sends the word you type)",
             toggle(S_ONLINE, g_cfg.onlineAnswers));
@@ -5389,6 +5478,11 @@ static void SetClick(float x, float y) {
         case S_COMMANDS: flip(L"Commands", g_cfg.commands); break;
         case S_WEBROW: flip(L"WebRow", g_cfg.webRow); break;
         case S_WINDOWS: flip(L"OpenWindows", g_cfg.windows); break;
+        case S_BOOKMARKS:
+            flip(L"Bookmarks", g_cfg.bookmarks);
+            if (g_cfg.bookmarks) StartBookmarks(true);
+            else g_bookmarks.clear(), g_bmStamp.clear();
+            break;
         case S_ONLINE: flip(L"OnlineAnswers", g_cfg.onlineAnswers); break;
         case S_LEARN: flip(L"Learn", g_cfg.learn); break;
         case S_CLIP_KEEP: {
@@ -5882,6 +5976,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == TIMER_FILES) {
                 KillTimer(hwnd, TIMER_FILES);
                 StartFileIndex();
+                StartBookmarks(true);
             } else if (wp == TIMER_ANSWER) {
                 KillTimer(hwnd, TIMER_ANSWER);
                 if (g_visible && AnswerKey(g_text) == g_answerWanted) FetchAnswer(g_answerWanted);
@@ -5986,6 +6081,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& w : *v) g_windows.push_back({w, MakeWordIndex(w.title), MakeWordIndex(w.app)});
             delete v;
             if (!Trim(g_text).empty()) RefreshKeep();
+            return 0;
+        }
+        case WM_APP_BOOKMARKS: {
+            auto* load = (BmLoad*)lp;
+            g_bmLoading = false;
+            if (load) {
+                g_bookmarks = std::move(load->items);
+                g_bmStamp = load->stamp;
+                delete load;
+                RefreshKeep();
+            }
             return 0;
         }
         case WM_APP_PVIMAGE:
