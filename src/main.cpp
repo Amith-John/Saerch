@@ -56,6 +56,7 @@
 #include "when.h"
 #include "files.h"
 #include "pdfrender.h"
+#include "clipboard.h"
 
 // ---------------------------------------------------------------------------------------------
 // Constants and small helpers
@@ -81,6 +82,7 @@ enum : UINT {
     WM_APP_SETTINGS,  // "Saerch.exe --settings" while it is already running
 };
 enum { HOTKEY_ID = 1, TIMER_CARET = 1, TIMER_ANIM = 2, TIMER_REINDEX = 3, TIMER_CTRL = 4 };
+enum { TIMER_CLIP = 9, TIMER_PASTE = 10 };  // clipboard history: read a new copy, paste a picked one
 enum { TRAY_OPEN = 100, TRAY_STARTUP, TRAY_REINDEX, TRAY_SETTINGS, TRAY_EXIT };
 
 // macOS Tahoe Spotlight proportions (in DIPs, which match macOS points): a 52-pt capsule search
@@ -268,6 +270,8 @@ struct Config {
     // Everything
     int evScope = 0;            // 0 whole PC, 1 only the folders above
     bool evHideSystem = true;   // leave out Windows, Program Files, AppData and the Recycle Bin
+    // Clipboard history: 0 off, 1 30 minutes, 2 8 hours, 3 7 days (Clip::RetentionSecs)
+    int clipKeep = 2;
 };
 
 struct AccentDef {
@@ -376,7 +380,9 @@ static void LoadConfig() {
             "WorldClock=1\r\n"
             "SettingsPages=1\r\n"
             "Commands=1\r\n"
-            "WebRow=1\r\n";
+            "WebRow=1\r\n"
+            "; Clipboard history (Ctrl+5): Off, 30min, 8h or 7days. Private copies (password managers) are skipped\r\n"
+            "ClipboardHistory=8h\r\n";
         HANDLE f = CreateFileW(g_iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
             DWORD w;
@@ -437,6 +443,10 @@ static void LoadConfig() {
     c.webRow = flag(L"WebRow", true);
     c.evScope = Fold(IniGet(L"EverythingScope", L"PC")) == L"folders" ? 1 : 0;
     c.evHideSystem = flag(L"EverythingHideSystem", true);
+    {
+        std::wstring k = Fold(IniGet(L"ClipboardHistory", L"8h"));
+        c.clipKeep = k == L"off" || k == L"0" ? 0 : k == L"30min" ? 1 : k == L"7days" ? 3 : 2;
+    }
     g_cfg = c;
 }
 
@@ -796,7 +806,7 @@ static WordIndex MakeWordIndex(const std::wstring& text) {
 // Results
 // ---------------------------------------------------------------------------------------------
 
-enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action };
+enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action, Clip };
 
 struct Result {
     Kind kind = Kind::App;
@@ -831,8 +841,14 @@ static double g_fileIndexAt = -1e9;
 static std::wstring g_evFor;                       // Everything search the items below answer
 static std::vector<Files::EvItem> g_evItems;
 static std::wstring g_evAsked;                     // last search sent to Everything
-static int g_category = 0;                         // 0 All, 1 Apps, 2 Files, 3 Actions (Ctrl+1-4)
-static const wchar_t* kCategoryNames[] = {L"All", L"Applications", L"Files", L"Actions"};
+static int g_category = 0;                         // 0 All, 1 Apps, 2 Files, 3 Actions, 4 Clipboard (Ctrl+1-5)
+static const wchar_t* kCategoryNames[] = {L"All", L"Applications", L"Files", L"Actions", L"Clipboard"};
+// ---- Clipboard history state ------------------------------------------------------------------
+static Clip::History g_clip;
+static HWND g_prevFg = nullptr;  // the window that was in front before the bar opened (for pasting)
+static std::wstring ClipPath() { return DataDir() + L"\\clipboard.tsv"; }
+static bool ClipOn() { return g_cfg.clipKeep > 0; }
+static void CollectClips(const std::wstring& query);
 static void StartFileIndex();
 static void AskEverything(const std::wstring& search, bool newestFirst);
 static void CollectBrowse();
@@ -998,7 +1014,8 @@ static std::wstring AnswerKey(const std::wstring& raw) {
 }
 
 // Actions panel (Ctrl+K), in the spirit of Raycast's action menu.
-enum class ActId { Open, Admin, Location, Properties, CopyPath, CopyName, CopyResult, CopyUrl, Uninstall, QuickLook, OpenWith };
+enum class ActId { Open, Admin, Location, Properties, CopyPath, CopyName, CopyResult, CopyUrl, Uninstall, QuickLook, OpenWith,
+                   ClipDelete };
 struct Action {
     ActId id;
     std::wstring name;
@@ -1097,6 +1114,11 @@ static void CollectResults() {
     std::wstring raw = Trim(g_text);
     if (raw.empty()) {
         if (g_category) CollectBrowse();  // a category with no text lists everything in it
+        return;
+    }
+    // Clipboard history: the Clipboard category (Ctrl+5) or "clip:" searches what you copied.
+    if (g_category == 4 || Fold(raw).rfind(L"clip:", 0) == 0) {
+        CollectClips(g_category == 4 ? raw : Trim(raw.substr(5)));
         return;
     }
 
@@ -1365,7 +1387,10 @@ static void GroupResults() {
     if (g_category)
         for (int i = 0; i < (int)in.size(); i++) {
             const Result& r = in[i];
-            bool keep = g_category == 1 ? isApp(r) : g_category == 2 ? isFile(r) : isAction(r);
+            bool keep = g_category == 1   ? isApp(r)
+                        : g_category == 2 ? isFile(r)
+                        : g_category == 3 ? isAction(r)
+                                          : r.kind == Kind::Clip;
             if (!keep) used[i] = true;
         }
     // A category or a file filter is a request to see more of one kind.
@@ -1399,6 +1424,7 @@ static void GroupResults() {
     section([](const Result& r) { return r.kind == Kind::Setting; }, L"Settings", focused ? 60 : 5);
     section([](const Result& r) { return r.kind == Kind::Command; }, L"Commands", focused ? 60 : 4);
     section([](const Result& r) { return r.kind == Kind::Url; }, L"Website", 1);
+    section([](const Result& r) { return r.kind == Kind::Clip; }, L"Clipboard", (int)Clip::kMaxEntries);
     if (!g_category) section([](const Result& r) { return r.kind == Kind::Web; }, L"Search the Web", 1);
     // Row positions inside the list (answer cards are taller than rows).
     g_itemY.clear();
@@ -2207,15 +2233,16 @@ static void DrawRow(int i, float y, bool selected) {
 
 // ---- Category buttons on the bar ----
 static const float kChipR = 15.f;
-static D2D1_ELLIPSE ChipCircle(int c) {  // c = 1..3, left to right
-    float cx = g_drawW - 14 - kChipR - (3 - c) * (2 * kChipR + 6);
+static int ChipCount() { return ClipOn() ? 4 : 3; }  // Apps, Files, Actions (+ Clipboard)
+static D2D1_ELLIPSE ChipCircle(int c) {  // c = 1..ChipCount(), left to right
+    float cx = g_drawW - 14 - kChipR - (ChipCount() - c) * (2 * kChipR + 6);
     return D2D1::Ellipse(D2D1::Point2F(cx, kInputH / 2), kChipR, kChipR);
 }
 // Category under a point in client pixels, or 0.
 static int ChipAt(int xPx, int yPx) {
     if (!g_cfg.chips) return 0;
     float x = xPx / g_scale - kMargin, y = yPx / g_scale - kMargin;
-    for (int c = 1; c <= 3; c++) {
+    for (int c = 1; c <= ChipCount(); c++) {
         D2D1_ELLIPSE e = ChipCircle(c);
         float dx = x - e.point.x, dy = y - e.point.y;
         if (dx * dx + dy * dy <= (kChipR + 2) * (kChipR + 2)) return c;
@@ -2426,12 +2453,12 @@ static void Render() {
     wchar_t mag[2] = {0xE721, 0};
     Text(mag, g_fmtMag, D2D1::RectF(16, 0, 48, kInputH), g_pal.sub);
     // Category buttons at the right end of the bar (Tahoe's Apps / Files / Actions).
-    for (int c = 1; c <= 3 && g_cfg.chips; c++) {
+    for (int c = 1; c <= ChipCount() && g_cfg.chips; c++) {
         D2D1_ELLIPSE e = ChipCircle(c);
         bool on = g_category == c;
         g_brush->SetColor(on ? g_accent : g_pal.field);
         g_rt->FillEllipse(e, g_brush);
-        static const wchar_t glyphs[] = {0, 0xE80A, 0xE8B7, 0xE945};
+        static const wchar_t glyphs[] = {0, 0xE80A, 0xE8B7, 0xE945, 0xE77F};
         wchar_t g[2] = {glyphs[c], 0};
         Text(g, g_fmtGlyphSm, D2D1::RectF(e.point.x - 14, e.point.y - 14, e.point.x + 14, e.point.y + 14),
              on ? g_pal.selText : g_pal.sub);
@@ -2446,7 +2473,7 @@ static void Render() {
         iw -= w + 8;
     }
     if (g_text.empty())
-        Text(g_category ? L"Search " + std::wstring(g_category == 1 ? L"applications" : g_category == 2 ? L"files" : L"actions")
+        Text(g_category ? L"Search " + std::wstring(g_category == 1 ? L"applications" : g_category == 2 ? L"files" : g_category == 3 ? L"actions" : L"clipboard")
                         : std::wstring(L"Search"),
              g_fmtInput, D2D1::RectF(ix, 0, ix + iw, kInputH), g_pal.faint);
     IDWriteTextLayout* lay = nullptr;
@@ -2673,7 +2700,16 @@ static void HideLauncher() {
     SaveLearn();
 }
 
+static void ClipPruneAndSave() {
+    g_clip.Prune(Clip::RetentionSecs(g_cfg.clipKeep), Clip::NowSec());
+    if (g_clip.Dirty()) g_clip.Save(ClipPath());
+}
+
 static void ShowLauncher() {
+    {
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != g_hwnd) g_prevFg = fg;  // clipboard rows paste back into it
+    }
     if (IniChanged()) {
         UnregisterHotKey(g_hwnd, HOTKEY_ID);
         LoadConfig();
@@ -2768,6 +2804,7 @@ static void ShowLauncher() {
     // Quiet refresh if the index is old (new Store apps don't touch the Start menu folders).
     if (NowSec() - g_lastIndex > 300) StartIndex(g_hwnd);
     if (g_cfg.files && NowSec() - g_fileIndexAt > 900) StartFileIndex();
+    ClipPruneAndSave();
 }
 
 static void RunCommand(const std::wstring& id) {
@@ -2885,6 +2922,7 @@ static void DoLaunch(LaunchJob* job) {
         }
         case Kind::Calc:
         case Kind::Action:
+        case Kind::Clip:
             break;
     }
     delete job;
@@ -2906,6 +2944,15 @@ static void Activate(int i, LaunchHow how) {
     if (r.kind == Kind::Action) {
         std::wstring cmd = r.target;
         if (DoActionCommand(cmd)) HideLauncher();
+        return;
+    }
+    if (r.kind == Kind::Clip) {
+        // Put it back on the clipboard, then paste it into the window that was in front.
+        CopyToClipboard(g_hwnd, r.copyText);
+        HWND prev = g_prevFg;
+        HideLauncher();
+        if (how == LaunchHow::Open && prev && IsWindow(prev) && SetForegroundWindow(prev))
+            SetTimer(g_hwnd, TIMER_PASTE, 90, nullptr);
         return;
     }
     if (r.destructive && g_confirm != i) {
@@ -2978,6 +3025,11 @@ static std::vector<Action> BuildActions(const Result& r) {
             a.push_back({ActId::CopyUrl, L"Copy link", {}, 0xE71B});
             a.push_back({ActId::CopyName, L"Copy text", {L"Ctrl", L"C"}, 0xE8C8});
             break;
+        case Kind::Clip:
+            a.push_back({ActId::Open, L"Paste", {L"↵"}, 0xE77F});
+            a.push_back({ActId::CopyName, L"Copy", {L"Ctrl", L"C"}, 0xE8C8});
+            a.push_back({ActId::ClipDelete, L"Remove from history", {}, 0xE74D, true});
+            break;
     }
     return a;
 }
@@ -3036,10 +3088,18 @@ static void RunAction(int shownIndex) {
             break;
         case ActId::CopyName:
             CopyToClipboard(g_hwnd, r.kind == Kind::Calc ? r.subtitle
-                                    : (r.kind == Kind::Web || r.kind == Kind::Answer) ? r.copyText
-                                                                                       : r.title);
+                                    : (r.kind == Kind::Web || r.kind == Kind::Answer || r.kind == Kind::Clip) ? r.copyText
+                                                                                                               : r.title);
             Toast(L"Copied");
             break;
+        case ActId::ClipDelete: {
+            std::wstring text = r.copyText;
+            g_clip.Remove(text);
+            g_clip.Save(ClipPath());
+            RefreshKeep();
+            Toast(L"Removed from clipboard history");
+            break;
+        }
         case ActId::CopyUrl:
             CopyToClipboard(g_hwnd, r.target);
             Toast(L"Copied link");
@@ -3227,7 +3287,7 @@ static bool OnKey(WPARAM vk) {
             return true;
         case VK_TAB:
             // Autocomplete with the selected result's name.
-            if (n && g_results[g_sel].kind != Kind::Web && g_results[g_sel].kind != Kind::Calc) {
+            if (n && g_results[g_sel].kind != Kind::Web && g_results[g_sel].kind != Kind::Calc && g_results[g_sel].kind != Kind::Clip) {
                 g_text = g_results[g_sel].title;
                 g_caret = g_anchor = (int)g_text.size();
                 Refresh();
@@ -3315,8 +3375,9 @@ static bool OnKey(WPARAM vk) {
             }
             return true;
         }
-        if (vk >= '1' && vk <= '4') {  // categories, like Cmd+1-4 in Tahoe's Spotlight
-            SetCategory((int)(vk - '1'));
+        if (vk >= '1' && vk <= '5') {  // categories, like Cmd+1-4 in Tahoe's Spotlight (5 = Clipboard)
+            if (vk == '5' && !ClipOn()) Toast(L"Clipboard history is off (Settings → Search)");
+            else SetCategory((int)(vk - '1'));
             return true;
         }
         if (vk == 'Y') {
@@ -3905,8 +3966,44 @@ static bool DoActionCommand(const std::wstring& cmd) {
 }
 
 // An empty bar with a category selected lists that category (Ctrl+2/3/4).
+// Clipboard history rows, newest first; `query` keeps only entries containing every word.
+static void CollectClips(const std::wstring& query) {
+    if (!ClipOn()) return;
+    std::vector<std::wstring> words = SplitSpaces(Fold(Trim(query)));
+    long long now = Clip::NowSec();
+    for (auto& e : g_clip.Items()) {
+        if (!words.empty()) {
+            if (e.folded.empty()) e.folded = Fold(e.text);
+            bool all = true;
+            for (auto& w : words)
+                if (e.folded.find(w) == std::wstring::npos) all = false;
+            if (!all) continue;
+        }
+        Result r;
+        r.kind = Kind::Clip;
+        r.glyph = 0xE77F;
+        r.title = Clip::OneLine(e.text);
+        r.subtitle = Clip::Ago(e.at, now);
+        size_t lines = std::count(e.text.begin(), e.text.end(), L'\n');
+        if (lines) r.subtitle += L"  ·  " + std::to_wstring(lines + 1) + L" lines";
+        r.target = e.text;
+        r.copyText = e.text;
+        if (!words.empty()) {  // highlight the first match of each word in the visible line
+            std::wstring low = Fold(r.title);
+            if (low.size() == r.title.size())
+                for (auto& w : words) {
+                    size_t at = low.find(w);
+                    for (size_t k = 0; at != std::wstring::npos && k < w.size(); k++) r.hl.push_back((int)(at + k));
+                }
+        }
+        g_results.push_back(std::move(r));
+    }
+}
+
 static void CollectBrowse() {
-    if (g_category == 1) {
+    if (g_category == 4) {
+        CollectClips(L"");
+    } else if (g_category == 1) {
         std::vector<int> idx(g_apps.size());
         for (int i = 0; i < (int)idx.size(); i++) idx[i] = i;
         std::sort(idx.begin(), idx.end(), [](int a, int b) { return _wcsicmp(g_apps[a].name.c_str(), g_apps[b].name.c_str()) < 0; });
@@ -4577,7 +4674,7 @@ enum SetId { S_NONE, S_NAV, S_HOTKEY, S_STARTUP, S_KEEP, S_MONITOR, S_THEME, S_A
              S_WIDTH, S_ROWS_DOWN, S_ROWS_UP, S_POSITION, S_CHIPS, S_PATHS, S_ENGINE, S_CALC, S_CLOCK, S_SETPAGES,
              S_COMMANDS, S_WEBROW, S_ONLINE, S_LEARN, S_LEARN_RESET, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
              S_EVERYTHING, S_EV_GET, S_EV_SCOPE, S_EV_HIDE, S_RESCAN, S_NOTES, S_DATA, S_UPDATE, S_UPDATE_GET,
-             S_GITHUB, S_RESET_ALL };
+             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR };
 struct SetHit {
     D2D1_RECT_F r;
     SetId id;
@@ -4906,7 +5003,7 @@ static void SetPaint() {
         head(L"Tips");
         {
             const wchar_t* tips =
-                L"Type ` on an empty bar to search files only.   Ctrl+1 / 2 / 3 / 4 pick a category.\n"
+                L"Type ` on an empty bar to search files only.   Ctrl+1 / 2 / 3 / 4 / 5 pick a category.\n"
                 L"Ctrl+K shows actions for the selected result.   Hold Alt to see file paths.\n"
                 L"→ at the end of the text previews the selected file.   Ctrl+Y opens Quick Look.";
             D2D1_RECT_F r = D2D1::RectF(x0, y, x1, y + 84);
@@ -5001,6 +5098,15 @@ static void SetPaint() {
         {
             auto reset = button(S_LEARN_RESET, L"Reset", 20);
             row(0xE894, L"Forget what I've opened", L"Clears the learned ranking", reset.second);
+        }
+        head(L"Clipboard");
+        row(0xE77F, L"Clipboard history", L"Ctrl+5 lists what you copied. Password managers' copies are skipped",
+            segmented(S_CLIP_KEEP, {L"Off", L"30 min", L"8 hours", L"7 days"}, g_cfg.clipKeep), 420);
+        {
+            auto clear = button(S_CLIP_CLEAR, L"Clear", 20);
+            row(0xE74D, L"Clear clipboard history",
+                std::to_wstring(g_clip.Items().size()) + (g_clip.Items().size() == 1 ? L" item" : L" items") + L", stored in clipboard.tsv",
+                clear.second);
         }
     } else if (g_setPage == 3) {  // ---- Files ----
         row(0xE8B7, L"Search files and folders", L"Desktop, Documents, Downloads, Pictures, Music, Videos, OneDrive",
@@ -5204,6 +5310,18 @@ static void SetClick(float x, float y) {
         case S_WEBROW: flip(L"WebRow", g_cfg.webRow); break;
         case S_ONLINE: flip(L"OnlineAnswers", g_cfg.onlineAnswers); break;
         case S_LEARN: flip(L"Learn", g_cfg.learn); break;
+        case S_CLIP_KEEP: {
+            static const wchar_t* keep[] = {L"Off", L"30min", L"8h", L"7days"};
+            SetIni(L"ClipboardHistory", keep[std::clamp(h.value, 0, 3)]);
+            ClipPruneAndSave();  // Off empties it and deletes the file
+            break;
+        }
+        case S_CLIP_CLEAR:
+            if (MessageBoxW(g_setHwnd, L"Clear your clipboard history?", L"Saerch", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
+                g_clip.Clear();
+                g_clip.Save(ClipPath());
+            }
+            break;
         case S_LEARN_RESET:
             if (MessageBoxW(g_setHwnd, L"Forget which results you've opened? The ranking starts fresh.", L"Saerch",
                             MB_OKCANCEL | MB_ICONQUESTION) == IDOK)
@@ -5689,6 +5807,45 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == TIMER_REINDEX) {
                 KillTimer(hwnd, TIMER_REINDEX);
                 StartIndex(hwnd);
+            } else if (wp == TIMER_CLIP) {
+                // Read the new copy. Another app may still hold the clipboard; try again shortly.
+                static int tries = 0;
+                std::wstring text;
+                bool skip = false;
+                if (!Clip::ReadForHistory(hwnd, text, skip)) {
+                    if (++tries < 5) return 0;  // the timer fires again
+                    skip = true;
+                }
+                tries = 0;
+                KillTimer(hwnd, TIMER_CLIP);
+                if (!skip && ClipOn()) {
+                    long long now = Clip::NowSec();
+                    g_clip.Add(text, now);
+                    g_clip.Prune(Clip::RetentionSecs(g_cfg.clipKeep), now);
+                    g_clip.Save(ClipPath());
+                    if (g_visible && (g_category == 4 || Fold(Trim(g_text)).rfind(L"clip:", 0) == 0)) RefreshKeep();
+                }
+            } else if (wp == TIMER_PASTE) {
+                KillTimer(hwnd, TIMER_PASTE);
+                // Ctrl+V into the window the bar was opened over. Keys still held (Ctrl, Alt) are
+                // released first so they don't turn the paste into another shortcut.
+                if (!g_visible && GetForegroundWindow() == g_prevFg) {
+                    std::vector<INPUT> in;
+                    auto key = [&](WORD vk, bool up) {
+                        INPUT i = {};
+                        i.type = INPUT_KEYBOARD;
+                        i.ki.wVk = vk;
+                        i.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+                        in.push_back(i);
+                    };
+                    for (WORD vk : {(WORD)VK_MENU, (WORD)VK_SHIFT, (WORD)VK_LWIN})
+                        if (GetAsyncKeyState(vk) < 0) key(vk, true);
+                    key(VK_CONTROL, false);
+                    key('V', false);
+                    key('V', true);
+                    key(VK_CONTROL, true);
+                    SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
+                }
             }
             return 0;
         case WM_APP_INDEXED: {
@@ -5721,6 +5878,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_APP_FOLDERCHANGED:
             SetTimer(hwnd, TIMER_REINDEX, 4000, nullptr);  // restarts the debounce
+            return 0;
+        case WM_CLIPBOARDUPDATE:
+            // Apps often write the clipboard in several steps; read it once they're done.
+            if (ClipOn()) SetTimer(hwnd, TIMER_CLIP, 80, nullptr);
             return 0;
         case WM_APP_LAUNCH:
             DoLaunch((LaunchJob*)lp);
@@ -5798,6 +5959,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             SaveLearn();
+            RemoveClipboardFormatListener(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             PostQuitMessage(0);
             return 0;
@@ -5905,6 +6067,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         }
     }
     LoadAlarms();                                  // reminders saved from last time; missed ones fire now
+    g_clip.Load(ClipPath());                       // clipboard history, minus what has expired
+    ClipPruneAndSave();
+    AddClipboardFormatListener(g_hwnd);
     {  // temporary preview copies left over from a previous run
         WIN32_FIND_DATAW fd;
         std::wstring dir = PvTempDir();
