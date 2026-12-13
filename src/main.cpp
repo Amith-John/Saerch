@@ -60,6 +60,7 @@
 #include "winlist.h"
 #include "bookmarks.h"
 #include "contents.h"
+#include "pdftext.h"
 
 // ---------------------------------------------------------------------------------------------
 // Constants and small helpers
@@ -286,6 +287,7 @@ struct Config {
     bool windows = true;        // open windows in results (switch to them)
     bool bookmarks = true;      // Chrome, Edge and Brave bookmarks in results
     bool contents = true;       // search inside files with the Windows Search index
+    bool readPdfs = true;       // read PDF text ourselves too (pdftext.h), for PDFs the index can't read
     std::vector<QuickKey> quickKeys;
 };
 
@@ -464,6 +466,7 @@ static void LoadConfig() {
     c.windows = flag(L"OpenWindows", true);
     c.bookmarks = flag(L"Bookmarks", true);
     c.contents = flag(L"SearchContents", true);
+    c.readPdfs = flag(L"ReadPdfs", true);
     // Quick Keys: a few examples are written once, so the section is there to edit.
     if (IniGet(L"QuickKeysAdded", L"0") != L"1") {
         wchar_t probe[8] = {};
@@ -1201,16 +1204,15 @@ static bool IsContentPrefix(const std::wstring& folded) {
     return folded.rfind(L"content:", 0) == 0 || folded.rfind(L"in:", 0) == 0;
 }
 
-// The index query for the current text, or "" when it shouldn't search inside files.
-static std::wstring ContentSql(std::wstring* label = nullptr) {
-    if (!g_cfg.files || !g_cfg.contents || g_category == 1 || g_category == 3 || g_category == 4) return L"";
+// What the current text asks to find inside files; false when it shouldn't search inside files.
+static bool ContentRequest(Contents::Request& rq, std::wstring* label) {
+    if (!g_cfg.files || !g_cfg.contents || g_category == 1 || g_category == 3 || g_category == 4) return false;
     std::wstring raw = Trim(g_text);
-    if (raw.empty() || raw[0] == L'?') return L"";
+    if (raw.empty() || raw[0] == L'?') return false;
     std::wstring f = Fold(raw);
     for (auto& e : kEngines)
-        if (f.rfind(e.prefix, 0) == 0) return L"";
-    if (f.rfind(L"clip:", 0) == 0) return L"";
-    Contents::Request rq;
+        if (f.rfind(e.prefix, 0) == 0) return false;
+    if (f.rfind(L"clip:", 0) == 0) return false;
     if (IsContentPrefix(f)) {
         rq.words = SplitSpaces(Trim(f.substr(f.find(L':') + 1)));
     } else {
@@ -1220,7 +1222,7 @@ static std::wstring ContentSql(std::wstring* label = nullptr) {
     }
     size_t letters = 0;
     for (auto& w : rq.words) letters += w.size();
-    if (letters < 3) return L"";
+    if (letters < 3) return false;
     static const std::wstring profile = KnownFolder(FOLDERID_Profile);
     rq.scopes.push_back(profile);
     for (auto& x : g_cfg.extraFolders)
@@ -1229,7 +1231,13 @@ static std::wstring ContentSql(std::wstring* label = nullptr) {
         label->clear();
         for (auto& w : rq.words) *label += (label->empty() ? L"" : L" ") + w;
     }
-    return Contents::BuildSql(rq);
+    return true;
+}
+
+// The index query for the current text (also the cache key), or "" when there is none.
+static std::wstring ContentSql(std::wstring* label = nullptr) {
+    Contents::Request rq;
+    return ContentRequest(rq, label) ? Contents::BuildSql(rq) : L"";
 }
 
 // Adds the index's answer for the current text, skipping files already listed by name.
@@ -2920,6 +2928,144 @@ struct ContentJob {
     std::shared_ptr<std::vector<Contents::Hit>> hits;
 };
 
+// ---- PDF text, read by Saerch itself (pdftext.h) ------------------------------------------------
+// The Windows Search index only has a PDF's text if the PDF filter installed on the PC could read
+// it, which often fails. So after each file scan a low-priority thread reads new or changed PDFs
+// into pdftext.bin, and searches inside files also look through that file.
+static std::mutex g_pdfLock;  // held while pdftext.bin is read or replaced
+static std::atomic<bool> g_pdfBuilding{false};
+static int g_pdfCount = -1;  // PDFs with text, after the last pass (-1 = not known yet)
+enum : UINT { WM_APP_PDFTEXT = WM_APP + 49 };
+static std::wstring PdfCachePath() { return DataDir() + L"\\pdftext.bin"; }
+
+static void StartPdfText() {
+    if (!g_cfg.files || !g_cfg.contents || !g_cfg.readPdfs || !g_fileIndex || g_pdfBuilding.exchange(true)) return;
+    struct Want {
+        std::wstring path;
+        ULONGLONG size, mtime;
+    };
+    auto want = std::make_shared<std::vector<Want>>();
+    const Files::Index& ix = *g_fileIndex;
+    for (auto& e : ix.entries) {
+        if (e.isDir || e.nameLen < 5 || e.size > (40ull << 20)) continue;
+        std::wstring_view low = ix.Lower(e);
+        if (low.substr(low.size() - 4) != L".pdf") continue;
+        std::wstring p = ix.Path(e);
+        if (!Contents::SkippedPath(p)) want->push_back({std::move(p), e.size, e.mtime});
+    }
+    std::thread([want] {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);  // low CPU and disk priority
+        const std::wstring file = PdfCachePath();
+        std::string old;
+        {
+            std::lock_guard<std::mutex> lock(g_pdfLock);
+            old = Pdf::ReadAll(file);
+        }
+        struct Prev {
+            ULONGLONG size, mtime;
+            std::string_view text;
+        };
+        std::unordered_map<std::string, Prev> prev;
+        Pdf::ForEach(old, [&](std::string_view path, ULONGLONG size, ULONGLONG mtime, std::string_view text) {
+            prev[std::string(path)] = {size, mtime, text};
+            return true;
+        });
+        std::vector<Pdf::Record> recs;
+        recs.reserve(want->size());
+        std::unordered_set<std::string> done;
+        int fresh = 0, withText = 0;
+        bool stopped = false;
+        auto save = [&](bool final) {
+            std::vector<Pdf::Record> all;
+            const std::vector<Pdf::Record>* out = &recs;
+            if (!final) {  // a checkpoint keeps what isn't re-checked yet
+                all = recs;
+                for (auto& kv : prev)
+                    if (!done.count(kv.first)) all.push_back({kv.first, kv.second.size, kv.second.mtime, std::string(kv.second.text)});
+                out = &all;
+            }
+            std::lock_guard<std::mutex> lock(g_pdfLock);
+            Pdf::WriteCache(file, *out);
+        };
+        for (auto& w : *want) {
+            if (!g_cfg.readPdfs) {  // turned off in Settings meanwhile
+                stopped = true;
+                break;
+            }
+            Pdf::Record r;
+            r.path = Pdf::Utf8(w.path);
+            r.size = w.size, r.mtime = w.mtime;
+            if (!done.insert(r.path).second) continue;
+            auto it = prev.find(r.path);
+            if (it != prev.end() && it->second.size == w.size && it->second.mtime == w.mtime) {
+                r.text = std::string(it->second.text);
+            } else {
+                r.text = Pdf::Utf8(Fold(Pdf::ExtractText(w.path)));
+                if (++fresh % 100 == 0) save(false);
+            }
+            withText += !r.text.empty();
+            recs.push_back(std::move(r));
+        }
+        if (!stopped && (fresh || recs.size() != prev.size())) save(true);
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        PostMessageW(g_hwnd, WM_APP_PDFTEXT, stopped ? (WPARAM)-1 : (WPARAM)withText, fresh > 0 || recs.size() != prev.size());
+    }).detach();
+}
+
+// PDFs from pdftext.bin whose text has every word: those with the words side by side first, then
+// newest first. Runs on a worker thread.
+static std::vector<Contents::Hit> SearchPdfs(const Contents::Request& rq) {
+    std::vector<Contents::Hit> hits;
+    if (!g_cfg.readPdfs) return hits;
+    const std::wstring& k = rq.kind;
+    if (!(k.empty() || k == L"file" || k == L"pdf" || k == L"doc")) return hits;
+    if (!rq.ext.empty() && _wcsicmp(rq.ext.c_str(), L"pdf") != 0) return hits;
+    std::vector<std::wstring> clean;
+    for (auto& w : rq.words) {
+        std::wstring c = Contents::CleanWord(w);
+        if (!c.empty()) clean.push_back(c);
+    }
+    if (clean.empty()) return hits;
+    std::vector<std::pair<std::string, bool>> words;  // UTF-8 word, prefix match
+    for (size_t i = 0; i < clean.size(); i++) words.push_back({Pdf::Utf8(clean[i]), Contents::PrefixWord(i, clean.size(), clean[i])});
+    std::string phrase;
+    for (auto& w : words) phrase += (phrase.empty() ? "" : " ") + w.first;
+    std::vector<bool> together;  // per hit: the words appear as one phrase
+    std::string raw;
+    {
+        std::lock_guard<std::mutex> lock(g_pdfLock);
+        raw = Pdf::ReadAll(PdfCachePath());
+    }
+    Pdf::ForEach(raw, [&](std::string_view path, ULONGLONG, ULONGLONG mtime, std::string_view text) {
+        if (text.empty() || mtime < rq.after || mtime >= rq.before) return true;
+        for (auto& w : words)
+            if (!Pdf::HasWord(text, w.first, w.second)) return true;
+        std::wstring p = Pdf::Wide(path);
+        bool inScope = rq.scopes.empty();
+        for (auto& s : rq.scopes)
+            if (!s.empty() && p.size() > s.size() && _wcsnicmp(p.c_str(), s.c_str(), s.size()) == 0 &&
+                (p[s.size()] == L'\\' || s.back() == L'\\'))
+                inScope = true;
+        if (!inScope || Contents::SkippedPath(p) || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+        Contents::Hit h;
+        h.path = p;
+        h.name = p.substr(p.find_last_of(L'\\') + 1);
+        h.mtime = mtime;
+        hits.push_back(std::move(h));
+        together.push_back(words.size() > 1 && Pdf::HasWord(text, phrase, words.back().second));
+        return true;
+    });
+    std::vector<size_t> order(hits.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (together[a] != together[b]) return (bool)together[a];
+        return hits[a].mtime > hits[b].mtime;
+    });
+    std::vector<Contents::Hit> sorted;
+    for (size_t i = 0; i < order.size() && i < (size_t)rq.top; i++) sorted.push_back(std::move(hits[order[i]]));
+    return sorted;
+}
+
 // Waits for a pause in typing, then asks the index (see TIMER_CONTENT).
 static void ScheduleContent() {
     KillTimer(g_hwnd, TIMER_CONTENT);
@@ -2937,9 +3083,24 @@ static void FetchContent(const std::wstring& sql) {
     if (g_contentCache.size() > 64) g_contentCache.clear();
     g_contentCache[sql] = nullptr;  // in flight
     g_contentJobs++;
-    std::thread([sql] {
+    Contents::Request rq;
+    ContentRequest(rq, nullptr);  // the request sql was built from
+    std::thread([sql, rq] {
         auto hits = std::make_shared<std::vector<Contents::Hit>>();
-        Contents::Query(sql, *hits);  // on failure (index off) the list stays empty
+        std::vector<Contents::Hit> index;
+        Contents::Query(sql, index);  // on failure (index off) the list stays empty
+        // PDFs Saerch read itself go first (the index may have no text for them), then the
+        // index's own ranking, without repeats.
+        std::vector<Contents::Hit> pdfs = SearchPdfs(rq);
+        auto add = [&](Contents::Hit& h) {
+            for (auto& m : *hits)
+                if (_wcsicmp(m.path.c_str(), h.path.c_str()) == 0) return;
+            hits->push_back(std::move(h));
+        };
+        for (size_t i = 0; i < pdfs.size() && i < 10; i++) add(pdfs[i]);
+        for (auto& h : index) add(h);
+        for (size_t i = 10; i < pdfs.size(); i++) add(pdfs[i]);
+        if (hits->size() > (size_t)rq.top) hits->resize(rq.top);
         auto* job = new ContentJob{sql, hits};
         g_contentJobs--;
         if (!PostMessageW(g_hwnd, WM_APP_CONTENT, 0, (LPARAM)job)) delete job;
@@ -5059,7 +5220,7 @@ enum SetId { S_NONE, S_NAV, S_HOTKEY, S_STARTUP, S_KEEP, S_MONITOR, S_THEME, S_A
              S_WIDTH, S_ROWS_DOWN, S_ROWS_UP, S_POSITION, S_CHIPS, S_PATHS, S_ENGINE, S_CALC, S_CLOCK, S_SETPAGES,
              S_COMMANDS, S_WEBROW, S_ONLINE, S_LEARN, S_LEARN_RESET, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
              S_EVERYTHING, S_EV_GET, S_EV_SCOPE, S_EV_HIDE, S_RESCAN, S_NOTES, S_DATA, S_UPDATE, S_UPDATE_GET,
-             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS, S_BOOKMARKS, S_CONTENTS, S_QK_EDIT };
+             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS, S_BOOKMARKS, S_CONTENTS, S_QK_EDIT, S_READ_PDFS };
 struct SetHit {
     D2D1_RECT_F r;
     SetId id;
@@ -5528,6 +5689,13 @@ static void SetPaint() {
                 running ? L"Finds documents by the words in them, using the Windows Search index. Try content:word"
                         : L"Windows Search is turned off on this PC, so this finds nothing",
                 toggle(S_CONTENTS, g_cfg.contents));
+            if (g_cfg.contents)
+                row(0xEA90, L"Read PDFs",
+                    !g_cfg.readPdfs     ? L"Off: PDFs are found only if Windows Search could read them"
+                    : g_pdfBuilding     ? L"Reading your PDFs in the background…"
+                    : g_pdfCount >= 0   ? std::to_wstring(g_pdfCount) + L" PDFs with text, stored in pdftext.bin. Scanned PDFs have no text to read"
+                                        : L"Saerch reads PDF text itself, so PDFs are found even when Windows couldn't read them",
+                    toggle(S_READ_PDFS, g_cfg.readPdfs));
         }
         head(L"Everything");
         {
@@ -5751,7 +5919,21 @@ static void SetClick(float x, float y) {
             StartFileIndex();
             break;
         case S_EVERYTHING: flip(L"UseEverything", g_cfg.everything); break;
-        case S_CONTENTS: flip(L"SearchContents", g_cfg.contents); break;
+        case S_CONTENTS:
+            flip(L"SearchContents", g_cfg.contents);
+            if (g_cfg.contents) StartPdfText();
+            break;
+        case S_READ_PDFS:
+            flip(L"ReadPdfs", g_cfg.readPdfs);
+            if (g_cfg.readPdfs) {
+                StartPdfText();
+            } else {  // forget what was read
+                std::lock_guard<std::mutex> lock(g_pdfLock);
+                DeleteFileW(PdfCachePath().c_str());
+                g_pdfCount = -1;
+            }
+            g_contentCache.clear();
+            break;
         case S_QK_EDIT: ShellExecuteW(nullptr, L"open", g_iniPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
         case S_EV_GET:
             GetEverything();
@@ -6335,6 +6517,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (current) RefreshKeep();
             return 0;
         }
+        case WM_APP_PDFTEXT:
+            g_pdfBuilding = false;
+            g_pdfCount = (int)wp;
+            if (lp) {  // new text: searches may find more now
+                g_contentCache.clear();
+                if (g_visible) ScheduleContent();
+            }
+            if (g_setHwnd) InvalidateRect(g_setHwnd, nullptr, FALSE);
+            return 0;
         case WM_APP_BOOKMARKS: {
             auto* load = (BmLoad*)lp;
             g_bmLoading = false;
@@ -6354,6 +6545,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_fileBuilding = false;
             g_fileIndexAt = NowSec();
             RefreshKeep();
+            StartPdfText();
             return 0;
         }
         case WM_COPYDATA: {  // Everything's reply to a file search

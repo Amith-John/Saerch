@@ -61,6 +61,10 @@ A kind prefix searches just that kind. Aliases work too. `doc`, `docs` and `word
 
 Saerch also finds documents by the words inside them, using the Windows Search index (the one File Explorer's search box uses, so nothing extra is installed). It asks the index once you pause typing and lists those files in their own **Documents containing “…”** section near the end, so the rows above never move. `content: words` (or `in: words`) searches only inside files. It covers your user folder and any extra folders you add. Turn it off in Settings → Files, which also shows whether Windows Search is running.
 
+Words must match whole words, except the last one, which may still be half typed. Folders full of program files (`node_modules`, `.git`, `AppData` and similar) are left out.
+
+Windows only knows a PDF's text if the PDF filter installed on your PC could read it, and many can't (PaperPort's, for example, misses most PDFs). So Saerch also reads the text of your PDFs itself: after each file scan, a low-priority background pass reads new or changed PDFs (up to 40 MB each) into `pdftext.bin` in your data folder. Each PDF is read once, and again only when it changes. Scanned PDFs (pictures of pages) and password-protected ones have no text to read. Turn this off with **Read PDFs** in Settings → Files, which also deletes `pdftext.bin`.
+
 ### Preview
 
 Select a file result, or a Start menu item that points to a file. Put the cursor at the end of the search text and press →. The search panel widens into a split view. The search field spans the full width, results stay on the left, and a preview of the selected file fills the right half. The results column narrows to about 420 pt to make room, and the preview is about 600 pt wide. The panel glides open and closed.
@@ -124,12 +128,12 @@ Right-click the tray icon and choose **Settings…**, open **Saerch Settings** f
 - **General:** the shortcut, start with Windows, remember the last search, which screen the bar opens on.
 - **Appearance:** System, Light or Dark theme; accent colour (Windows' own or eight presets); Mica background and tint strength; animations; bar width, number of rows shown, position, the category buttons, always showing file paths.
 - **Search:** web search engine; which result types appear (calculator and currency, world clock and dates, Windows Settings pages, commands, open windows, browser bookmarks, the web row); online answers; learning from what you open, and resetting it; Quick Keys; clipboard history and clearing it.
-- **Files:** file search and extra folders; searching inside files and whether Windows Search is running; Everything status, scope and hiding system files; rescanning.
+- **Files:** file search and extra folders; searching inside files and whether Windows Search is running; reading PDFs; Everything status, scope and hiding system files; rescanning.
 - **About:** version, check for updates, the project page, your data folder, and resetting all settings.
 
 `Saerch.exe --settings` opens Settings directly; `--quit` closes a running copy.
 
-Everything is stored in `%APPDATA%\Saerch`: `settings.ini`, `learned.tsv` (what you pick for each search), `reminders.tsv`, `notes.md`, `rates.json` and `clipboard.tsv` (clipboard history, when it is on).
+Everything is stored in `%APPDATA%\Saerch`: `settings.ini`, `learned.tsv` (what you pick for each search), `reminders.tsv`, `notes.md`, `rates.json`, `clipboard.tsv` (clipboard history, when it is on) and `pdftext.bin` (the text of your PDFs, when Read PDFs is on).
 
 ## Building
 
