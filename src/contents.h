@@ -50,8 +50,26 @@ inline std::wstring SqlDate(ULONGLONG ticks) {
     return b;
 }
 
+// How a typed word must match. Every word but the last must appear whole ("no" must not match
+// "node"); the last may still be half typed, so it matches as a prefix once it has 3 letters.
+inline bool PrefixWord(size_t i, size_t count, const std::wstring& w) { return i + 1 == count && w.size() >= 3; }
+
+// Folders full of tool and program files nobody means when they search their documents.
+inline const wchar_t* const kSkipDirs[] = {L"node_modules", L".git", L"AppData", L"site-packages", L".venv", L"__pycache__", L".cache"};
+
+// True when a path goes through one of kSkipDirs.
+inline bool SkippedPath(const std::wstring& path) {
+    for (const wchar_t* d : kSkipDirs) {
+        size_t n = wcslen(d);
+        for (size_t at = 0; (at = path.find(L'\\', at)) != std::wstring::npos; at++)
+            if (_wcsnicmp(path.c_str() + at + 1, d, n) == 0 && (path[at + 1 + n] == L'\\' || path[at + 1 + n] == 0))
+                return true;
+    }
+    return false;
+}
+
 struct Request {
-    std::vector<std::wstring> words;   // every word must appear in the file's text (prefix match)
+    std::vector<std::wstring> words;   // every word must appear in the file's text (see PrefixWord)
     std::vector<std::wstring> scopes;  // folders to look in
     ULONGLONG after = 0, before = ~0ULL;
     std::wstring ext;                  // "pdf"
@@ -61,12 +79,15 @@ struct Request {
 
 // The SQL for a request, or "" when there is nothing to search for.
 inline std::wstring BuildSql(const Request& r) {
-    std::wstring terms;
+    std::vector<std::wstring> words;
     for (auto& w : r.words) {
         std::wstring c = CleanWord(w);
-        if (c.empty()) continue;
+        if (!c.empty()) words.push_back(c);
+    }
+    std::wstring terms;
+    for (size_t i = 0; i < words.size(); i++) {
         if (!terms.empty()) terms += L" AND ";
-        terms += L"\"" + c + L"*\"";
+        terms += L"\"" + words[i] + (PrefixWord(i, words.size(), words[i]) ? L"*\"" : L"\"");
     }
     if (terms.empty()) return L"";
     std::wstring sql = L"SELECT TOP " + std::to_wstring(r.top) +
@@ -82,6 +103,7 @@ inline std::wstring BuildSql(const Request& r) {
         scope += (scope.empty() ? L"" : L" OR ") + std::wstring(L"SCOPE='file:") + q + L"'";
     }
     if (!scope.empty()) sql += L" AND (" + scope + L")";
+    for (const wchar_t* d : kSkipDirs) sql += L" AND NOT System.ItemPathDisplay LIKE '%\\" + std::wstring(d) + L"\\%'";
     if (r.after) sql += L" AND System.DateModified >= '" + SqlDate(r.after) + L"'";
     if (r.before != ~0ULL) sql += L" AND System.DateModified < '" + SqlDate(r.before) + L"'";
     std::wstring ext = CleanWord(r.ext);
