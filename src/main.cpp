@@ -59,6 +59,7 @@
 #include "clipboard.h"
 #include "winlist.h"
 #include "bookmarks.h"
+#include "contents.h"
 
 // ---------------------------------------------------------------------------------------------
 // Constants and small helpers
@@ -276,6 +277,7 @@ struct Config {
     int clipKeep = 2;
     bool windows = true;        // open windows in results (switch to them)
     bool bookmarks = true;      // Chrome, Edge and Brave bookmarks in results
+    bool contents = true;       // search inside files with the Windows Search index
 };
 
 struct AccentDef {
@@ -388,6 +390,8 @@ static void LoadConfig() {
             "OpenWindows=1\r\n"
             "; Bookmarks from Chrome, Edge and Brave (read from their Bookmarks files on this PC)\r\n"
             "Bookmarks=1\r\n"
+            "; Search inside files with the Windows Search index (what File Explorer's search uses)\r\n"
+            "SearchContents=1\r\n"
             "; Clipboard history (Ctrl+5): Off, 30min, 8h or 7days. Private copies (password managers) are skipped\r\n"
             "ClipboardHistory=8h\r\n";
         HANDLE f = CreateFileW(g_iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
@@ -450,6 +454,7 @@ static void LoadConfig() {
     c.webRow = flag(L"WebRow", true);
     c.windows = flag(L"OpenWindows", true);
     c.bookmarks = flag(L"Bookmarks", true);
+    c.contents = flag(L"SearchContents", true);
     c.evScope = Fold(IniGet(L"EverythingScope", L"PC")) == L"folders" ? 1 : 0;
     c.evHideSystem = flag(L"EverythingHideSystem", true);
     {
@@ -833,6 +838,7 @@ struct Result {
     bool destructive = false;
     std::wstring body;      // answer cards: the definition or summary
     std::wstring source;    // answer cards: "Dictionary" / "Wikipedia"
+    bool content = false;   // a file found by the words inside it (Windows Search index)
 };
 
 // ---- Quick answers state ----------------------------------------------------------------------
@@ -1132,6 +1138,80 @@ static bool LooksLikeUrl(const std::wstring& t) {
     return true;
 }
 
+// ---- Search inside files (Windows Search index) ----------------------------------------------
+// The SQL for the current text is also the cache key. Results arrive on WM_APP_CONTENT after a
+// short pause in typing, and are listed in their own section near the end.
+static std::unordered_map<std::wstring, std::shared_ptr<std::vector<Contents::Hit>>> g_contentCache;  // null = in flight
+static std::wstring g_contentWanted;  // SQL the current text asks for
+static std::wstring g_contentLabel;   // the words, for the section header
+static std::atomic<int> g_contentJobs{0};
+enum : UINT { WM_APP_CONTENT = WM_APP + 48 };
+enum { TIMER_CONTENT = 11 };
+
+// The text with plain-English dates turned into filters ("report from last week" -> "report date:week").
+static std::wstring EffectiveText() {
+    std::wstring raw = Trim(g_text);
+    std::wstring nat = Files::Natural(raw);
+    return nat.empty() ? raw : nat;
+}
+
+static bool IsContentPrefix(const std::wstring& folded) {
+    return folded.rfind(L"content:", 0) == 0 || folded.rfind(L"in:", 0) == 0;
+}
+
+// The index query for the current text, or "" when it shouldn't search inside files.
+static std::wstring ContentSql(std::wstring* label = nullptr) {
+    if (!g_cfg.files || !g_cfg.contents || g_category == 1 || g_category == 3 || g_category == 4) return L"";
+    std::wstring raw = Trim(g_text);
+    if (raw.empty() || raw[0] == L'?') return L"";
+    std::wstring f = Fold(raw);
+    for (auto& e : kEngines)
+        if (f.rfind(e.prefix, 0) == 0) return L"";
+    if (f.rfind(L"clip:", 0) == 0) return L"";
+    Contents::Request rq;
+    if (IsContentPrefix(f)) {
+        rq.words = SplitSpaces(Trim(f.substr(f.find(L':') + 1)));
+    } else {
+        Files::Filter ff = Files::ParseFilter(EffectiveText());
+        rq.words = SplitSpaces(Fold(ff.name));
+        rq.after = ff.after, rq.before = ff.before, rq.ext = ff.ext, rq.kind = ff.kind;
+    }
+    size_t letters = 0;
+    for (auto& w : rq.words) letters += w.size();
+    if (letters < 3) return L"";
+    static const std::wstring profile = KnownFolder(FOLDERID_Profile);
+    rq.scopes.push_back(profile);
+    for (auto& x : g_cfg.extraFolders)
+        if (_wcsnicmp(x.c_str(), profile.c_str(), profile.size()) != 0) rq.scopes.push_back(x);
+    if (label) {
+        label->clear();
+        for (auto& w : rq.words) *label += (label->empty() ? L"" : L" ") + w;
+    }
+    return Contents::BuildSql(rq);
+}
+
+// Adds the index's answer for the current text, skipping files already listed by name.
+static void AddContentHits() {
+    std::wstring label;
+    std::wstring sql = ContentSql(&label);
+    auto it = sql.empty() ? g_contentCache.end() : g_contentCache.find(sql);
+    if (it == g_contentCache.end() || !it->second) return;
+    g_contentLabel = label;
+    for (auto& h : *it->second) {
+        bool dup = false;
+        for (auto& r : g_results)
+            if (r.kind == Kind::File && _wcsicmp(r.target.c_str(), h.path.c_str()) == 0) {
+                dup = true;
+                break;
+            }
+        if (dup) continue;
+        Result r = FileResult(h.name, h.path, false);
+        r.content = true;
+        r.score = 100;
+        g_results.push_back(std::move(r));
+    }
+}
+
 static void CollectResults() {
     g_actOpen = false;  // the panel belonged to the old selection
     g_actFilter.clear();
@@ -1154,10 +1234,19 @@ static void CollectResults() {
         return;
     }
 
-    // File filters ("kind:pdf report", "ext:docx", "size:>10mb", "date:week") search files only.
-    Files::Filter ff = Files::ParseFilter(raw);
+    // "content:words" (or "in:words") searches only inside files.
+    if (IsContentPrefix(Fold(raw))) {
+        AddContentHits();
+        return;
+    }
+    // File filters ("kind:pdf report", "ext:docx", "size:>10mb", "date:week", or plain English
+    // like "report from last week") search files only.
+    Files::Filter ff = Files::ParseFilter(EffectiveText());
     if (ff.any) {
-        if (g_cfg.files) CollectFiles(ff, Fold(raw), g_results);
+        if (g_cfg.files) {
+            CollectFiles(ff, Fold(raw), g_results);
+            AddContentHits();
+        }
         return;
     }
 
@@ -1422,6 +1511,7 @@ static void CollectResults() {
     }
     // One letter is too vague for files, except when the Files category asks for files only.
     if (g_cfg.files && (q.size() >= 2 || g_category == 2)) CollectFiles(ff, q, g_results);
+    AddContentHits();  // files with these words inside, once the index has answered
     CollectActions(raw, g_results);  // timer, reminder, note, email
     // The web search row is the fallback (unless turned off in Settings).
     if (g_cfg.webRow) {
@@ -1474,7 +1564,8 @@ static void GroupResults() {
             if (!keep) used[i] = true;
         }
     // A category or a file filter is a request to see more of one kind.
-    bool focused = g_category != 0 || Files::ParseFilter(Trim(g_text)).any || Trim(g_text).empty();
+    bool focused = g_category != 0 || Files::ParseFilter(EffectiveText()).any || Trim(g_text).empty() ||
+                   IsContentPrefix(Fold(Trim(g_text)));
     int few = focused ? 60 : 4;
 
     // Instant answers lead: Calculator, Currency, World Clock or Date.
@@ -1499,7 +1590,7 @@ static void GroupResults() {
     // Each file kind gets its own section, ordered by its best match.
     std::vector<std::pair<std::wstring, int>> kinds;  // group, best score
     for (int i = 0; i < (int)in.size(); i++) {
-        if (used[i] || !isFile(in[i])) continue;
+        if (used[i] || !isFile(in[i]) || in[i].content) continue;
         auto it = std::find_if(kinds.begin(), kinds.end(), [&](auto& k) { return k.first == in[i].group; });
         if (it == kinds.end()) kinds.push_back({in[i].group, in[i].score});
         else it->second = std::max(it->second, in[i].score);
@@ -1509,10 +1600,11 @@ static void GroupResults() {
         // Within a section, best score first.
         std::vector<int> idx;
         for (int i = 0; i < (int)in.size(); i++)
-            if (!used[i] && isFile(in[i]) && in[i].group == g.first) idx.push_back(i);
+            if (!used[i] && isFile(in[i]) && !in[i].content && in[i].group == g.first) idx.push_back(i);
         std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return in[a].score > in[b].score; });
         for (int k = 0; k < (int)idx.size() && k < few; k++) take(idx[k], k == 0 ? g.first : L"");
     }
+    section([](const Result& r) { return r.content; }, L"Documents containing \u201C" + g_contentLabel + L"\u201D", focused ? 60 : 5);
     section([](const Result& r) { return r.kind == Kind::Answer && r.group == L"Definition"; }, L"Definition", 1);
     section([](const Result& r) { return r.kind == Kind::Answer && r.group == L"Wikipedia"; }, L"Wikipedia", 1);
     section([](const Result& r) { return r.kind == Kind::Setting; }, L"Settings", focused ? 60 : 5);
@@ -2743,6 +2835,37 @@ static void LoadRates(bool fetchIfStale) {
     }).detach();
 }
 
+struct ContentJob {
+    std::wstring sql;
+    std::shared_ptr<std::vector<Contents::Hit>> hits;
+};
+
+// Waits for a pause in typing, then asks the index (see TIMER_CONTENT).
+static void ScheduleContent() {
+    KillTimer(g_hwnd, TIMER_CONTENT);
+    std::wstring sql = ContentSql();
+    g_contentWanted = sql;
+    if (!sql.empty() && !g_contentCache.count(sql)) SetTimer(g_hwnd, TIMER_CONTENT, 300, nullptr);
+}
+
+static void FetchContent(const std::wstring& sql) {
+    if (sql.empty() || g_contentCache.count(sql)) return;
+    if (g_contentJobs > 2) {  // the index is slow right now; try again shortly
+        SetTimer(g_hwnd, TIMER_CONTENT, 300, nullptr);
+        return;
+    }
+    if (g_contentCache.size() > 64) g_contentCache.clear();
+    g_contentCache[sql] = nullptr;  // in flight
+    g_contentJobs++;
+    std::thread([sql] {
+        auto hits = std::make_shared<std::vector<Contents::Hit>>();
+        Contents::Query(sql, *hits);  // on failure (index off) the list stays empty
+        auto* job = new ContentJob{sql, hits};
+        g_contentJobs--;
+        if (!PostMessageW(g_hwnd, WM_APP_CONTENT, 0, (LPARAM)job)) delete job;
+    }).detach();
+}
+
 static void Refresh() {
     g_actOpen = false;
     g_actFilter.clear();
@@ -2752,6 +2875,7 @@ static void Refresh() {
     ResizeToFit();
     Invalidate();
     ScheduleAnswer();
+    ScheduleContent();
     PvSchedule();
 }
 
@@ -2941,6 +3065,7 @@ static void ShowLauncher() {
     if (NowSec() - g_lastIndex > 300) StartIndex(g_hwnd);
     if (g_cfg.files && NowSec() - g_fileIndexAt > 900) StartFileIndex();
     ClipPruneAndSave();
+    g_contentCache.clear();  // files change between opens; ask the index afresh
     StartWindowList();
     StartBookmarks(false);
 }
@@ -4839,7 +4964,7 @@ enum SetId { S_NONE, S_NAV, S_HOTKEY, S_STARTUP, S_KEEP, S_MONITOR, S_THEME, S_A
              S_WIDTH, S_ROWS_DOWN, S_ROWS_UP, S_POSITION, S_CHIPS, S_PATHS, S_ENGINE, S_CALC, S_CLOCK, S_SETPAGES,
              S_COMMANDS, S_WEBROW, S_ONLINE, S_LEARN, S_LEARN_RESET, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
              S_EVERYTHING, S_EV_GET, S_EV_SCOPE, S_EV_HIDE, S_RESCAN, S_NOTES, S_DATA, S_UPDATE, S_UPDATE_GET,
-             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS, S_BOOKMARKS };
+             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS, S_BOOKMARKS, S_CONTENTS };
 struct SetHit {
     D2D1_RECT_F r;
     SetId id;
@@ -5290,6 +5415,16 @@ static void SetPaint() {
                 if (!g_cfg.extraFolders.empty()) clear.second(r);
             });
         }
+        head(L"Inside files");
+        {
+            static double checkedAt = -1e9;
+            static bool running = false;
+            if (NowSec() - checkedAt > 5) running = Contents::ServiceRunning(), checkedAt = NowSec();
+            row(0xE8A5, L"Search inside files",
+                running ? L"Finds documents by the words in them, using the Windows Search index. Try content:word"
+                        : L"Windows Search is turned off on this PC, so this finds nothing",
+                toggle(S_CONTENTS, g_cfg.contents));
+        }
         head(L"Everything");
         {
             bool running = Files::EverythingWindow() != nullptr;
@@ -5512,6 +5647,7 @@ static void SetClick(float x, float y) {
             StartFileIndex();
             break;
         case S_EVERYTHING: flip(L"UseEverything", g_cfg.everything); break;
+        case S_CONTENTS: flip(L"SearchContents", g_cfg.contents); break;
         case S_EV_GET:
             GetEverything();
             SetTimer(g_setHwnd, 1, 2000, nullptr);  // repaint the status once it has started
@@ -5983,6 +6119,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == TIMER_REINDEX) {
                 KillTimer(hwnd, TIMER_REINDEX);
                 StartIndex(hwnd);
+            } else if (wp == TIMER_CONTENT) {
+                KillTimer(hwnd, TIMER_CONTENT);
+                if (g_visible && ContentSql() == g_contentWanted) FetchContent(g_contentWanted);
             } else if (wp == TIMER_CLIP) {
                 // Read the new copy. Another app may still hold the clipboard; try again shortly.
                 static int tries = 0;
@@ -6081,6 +6220,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& w : *v) g_windows.push_back({w, MakeWordIndex(w.title), MakeWordIndex(w.app)});
             delete v;
             if (!Trim(g_text).empty()) RefreshKeep();
+            return 0;
+        }
+        case WM_APP_CONTENT: {
+            auto* job = (ContentJob*)lp;
+            g_contentCache[job->sql] = job->hits;
+            bool current = g_visible && ContentSql() == job->sql;
+            delete job;
+            if (current) RefreshKeep();
             return 0;
         }
         case WM_APP_BOOKMARKS: {
