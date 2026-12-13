@@ -57,6 +57,7 @@
 #include "files.h"
 #include "pdfrender.h"
 #include "clipboard.h"
+#include "winlist.h"
 
 // ---------------------------------------------------------------------------------------------
 // Constants and small helpers
@@ -272,6 +273,7 @@ struct Config {
     bool evHideSystem = true;   // leave out Windows, Program Files, AppData and the Recycle Bin
     // Clipboard history: 0 off, 1 30 minutes, 2 8 hours, 3 7 days (Clip::RetentionSecs)
     int clipKeep = 2;
+    bool windows = true;        // open windows in results (switch to them)
 };
 
 struct AccentDef {
@@ -381,6 +383,7 @@ static void LoadConfig() {
             "SettingsPages=1\r\n"
             "Commands=1\r\n"
             "WebRow=1\r\n"
+            "OpenWindows=1\r\n"
             "; Clipboard history (Ctrl+5): Off, 30min, 8h or 7days. Private copies (password managers) are skipped\r\n"
             "ClipboardHistory=8h\r\n";
         HANDLE f = CreateFileW(g_iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
@@ -441,6 +444,7 @@ static void LoadConfig() {
     c.settingsPages = flag(L"SettingsPages", true);
     c.commands = flag(L"Commands", true);
     c.webRow = flag(L"WebRow", true);
+    c.windows = flag(L"OpenWindows", true);
     c.evScope = Fold(IniGet(L"EverythingScope", L"PC")) == L"folders" ? 1 : 0;
     c.evHideSystem = flag(L"EverythingHideSystem", true);
     {
@@ -806,7 +810,7 @@ static WordIndex MakeWordIndex(const std::wstring& text) {
 // Results
 // ---------------------------------------------------------------------------------------------
 
-enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action, Clip };
+enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action, Clip, Window };
 
 struct Result {
     Kind kind = Kind::App;
@@ -849,6 +853,14 @@ static HWND g_prevFg = nullptr;  // the window that was in front before the bar 
 static std::wstring ClipPath() { return DataDir() + L"\\clipboard.tsv"; }
 static bool ClipOn() { return g_cfg.clipKeep > 0; }
 static void CollectClips(const std::wstring& query);
+// ---- Open windows state -----------------------------------------------------------------------
+struct OpenWin {
+    WinList::Win w;
+    WordIndex title, app;  // prepared once when the list arrives, so typing only compares
+};
+static std::vector<OpenWin> g_windows;
+static std::atomic<bool> g_winListing{false};
+enum : UINT { WM_APP_WINDOWS = WM_APP + 46 };
 static void StartFileIndex();
 static void AskEverything(const std::wstring& search, bool newestFirst);
 static void CollectBrowse();
@@ -1015,7 +1027,7 @@ static std::wstring AnswerKey(const std::wstring& raw) {
 
 // Actions panel (Ctrl+K), in the spirit of Raycast's action menu.
 enum class ActId { Open, Admin, Location, Properties, CopyPath, CopyName, CopyResult, CopyUrl, Uninstall, QuickLook, OpenWith,
-                   ClipDelete };
+                   ClipDelete, CloseWindow };
 struct Action {
     ActId id;
     std::wstring name;
@@ -1340,6 +1352,28 @@ static void CollectResults() {
         g_results.push_back(r);
     }
     for (auto& r : rs) g_results.push_back(std::move(r));
+    // Open windows: a good match on the title or the program's name ("chrome", "excel").
+    if (g_cfg.windows && q.size() >= 2) {
+        for (auto& ow : g_windows) {
+            if (!IsWindow(ow.w.hwnd)) continue;
+            Match mt = MatchText(q, tokens, ow.title.folded, ow.title.starts, ow.title.acronym);
+            Match ma = MatchText(q, tokens, ow.app.folded, ow.app.starts, ow.app.acronym);
+            int score = std::max(mt.score, ma.score);
+            if (score < 600) continue;  // fuzzy hits in long titles are mostly noise
+            Result r;
+            r.kind = Kind::Window;
+            r.glyph = 0xE737;
+            r.title = ow.w.title;
+            r.subtitle = ow.w.app.empty() ? L"Window" : ow.w.app;
+            r.detail = ow.w.exe;
+            r.target = std::to_wstring((unsigned long long)(ULONG_PTR)ow.w.hwnd);
+            r.copyText = ow.w.title;
+            r.key = L"win:" + Fold(ow.w.app);
+            if (mt.score >= ma.score) r.hl = std::move(mt.positions);
+            r.score = score - 100 + LearnBonus(q, r.key);
+            g_results.push_back(std::move(r));
+        }
+    }
     // One letter is too vague for files, except when the Files category asks for files only.
     if (g_cfg.files && (q.size() >= 2 || g_category == 2)) CollectFiles(ff, q, g_results);
     CollectActions(raw, g_results);  // timer, reminder, note, email
@@ -1387,7 +1421,7 @@ static void GroupResults() {
     if (g_category)
         for (int i = 0; i < (int)in.size(); i++) {
             const Result& r = in[i];
-            bool keep = g_category == 1   ? isApp(r)
+            bool keep = g_category == 1   ? isApp(r) || r.kind == Kind::Window
                         : g_category == 2 ? isFile(r)
                         : g_category == 3 ? isAction(r)
                                           : r.kind == Kind::Clip;
@@ -1401,6 +1435,13 @@ static void GroupResults() {
     for (int i = 0; i < (int)in.size(); i++)
         if (!used[i] && in[i].kind == Kind::Calc) take(i, in[i].group.empty() ? L"Calculator" : in[i].group);
     section(isApp, L"Applications", focused ? 200 : 7);
+    {  // open windows, best match first
+        std::vector<int> idx;
+        for (int i = 0; i < (int)in.size(); i++)
+            if (!used[i] && in[i].kind == Kind::Window) idx.push_back(i);
+        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return in[a].score > in[b].score; });
+        for (int k = 0; k < (int)idx.size() && k < (focused ? 60 : 4); k++) take(idx[k], k == 0 ? L"Open Windows" : L"");
+    }
     section([](const Result& r) { return r.kind == Kind::Action; }, L"Actions", 6);
     // Each file kind gets its own section, ordered by its best match.
     std::vector<std::pair<std::wstring, int>> kinds;  // group, best score
@@ -2120,6 +2161,13 @@ static ID2D1Bitmap* IconFor(const Result& r) {
         RequestIconPath(r.key, r.target);
         return nullptr;
     }
+    if (r.kind == Kind::Window && !r.detail.empty()) {  // the program's icon
+        std::wstring key = L"exe:" + r.detail;
+        auto it = g_icons.find(key);
+        if (it != g_icons.end()) return it->second;
+        RequestIconPath(key, r.detail);
+        return nullptr;
+    }
     if (r.kind != Kind::App || r.app < 0 || r.app >= (int)g_apps.size()) return nullptr;
     const AppEntry& a = g_apps[r.app];
     auto it = g_icons.find(a.key);
@@ -2705,6 +2753,15 @@ static void ClipPruneAndSave() {
     if (g_clip.Dirty()) g_clip.Save(ClipPath());
 }
 
+// Lists the open windows on a worker thread; the list arrives as WM_APP_WINDOWS.
+static void StartWindowList() {
+    if (!g_cfg.windows || g_winListing.exchange(true)) return;
+    std::thread([] {
+        auto* v = new std::vector<WinList::Win>(WinList::Enumerate(GetCurrentProcessId()));
+        if (!PostMessageW(g_hwnd, WM_APP_WINDOWS, 0, (LPARAM)v)) delete v;
+    }).detach();
+}
+
 static void ShowLauncher() {
     {
         HWND fg = GetForegroundWindow();
@@ -2805,6 +2862,7 @@ static void ShowLauncher() {
     if (NowSec() - g_lastIndex > 300) StartIndex(g_hwnd);
     if (g_cfg.files && NowSec() - g_fileIndexAt > 900) StartFileIndex();
     ClipPruneAndSave();
+    StartWindowList();
 }
 
 static void RunCommand(const std::wstring& id) {
@@ -2920,6 +2978,12 @@ static void DoLaunch(LaunchJob* job) {
             }
             break;
         }
+        case Kind::Window: {
+            HWND h = (HWND)(ULONG_PTR)_wcstoui64(r.target.c_str(), nullptr, 10);
+            if (job->how == LaunchHow::Location) ShowInExplorer(r.detail);
+            else WinList::SwitchTo(h);
+            break;
+        }
         case Kind::Calc:
         case Kind::Action:
         case Kind::Clip:
@@ -3025,6 +3089,12 @@ static std::vector<Action> BuildActions(const Result& r) {
             a.push_back({ActId::CopyUrl, L"Copy link", {}, 0xE71B});
             a.push_back({ActId::CopyName, L"Copy text", {L"Ctrl", L"C"}, 0xE8C8});
             break;
+        case Kind::Window:
+            a.push_back({ActId::Open, L"Switch to window", {L"↵"}, 0xE737});
+            a.push_back({ActId::CloseWindow, L"Close window", {}, 0xE711, true});
+            if (!r.detail.empty()) a.push_back({ActId::Location, L"Show program in File Explorer", {L"Ctrl", L"↵"}, 0xEC50});
+            a.push_back({ActId::CopyName, L"Copy title", {}, 0xE8C8});
+            break;
         case Kind::Clip:
             a.push_back({ActId::Open, L"Paste", {L"↵"}, 0xE77F});
             a.push_back({ActId::CopyName, L"Copy", {L"Ctrl", L"C"}, 0xE8C8});
@@ -3092,6 +3162,15 @@ static void RunAction(int shownIndex) {
                                                                                                                : r.title);
             Toast(L"Copied");
             break;
+        case ActId::CloseWindow: {
+            HWND h = (HWND)(ULONG_PTR)_wcstoui64(r.target.c_str(), nullptr, 10);
+            if (IsWindow(h)) PostMessageW(h, WM_CLOSE, 0, 0);  // the app may still ask to save
+            g_windows.erase(std::remove_if(g_windows.begin(), g_windows.end(), [h](const OpenWin& w) { return w.w.hwnd == h; }),
+                            g_windows.end());
+            RefreshKeep();
+            Toast(L"Asked the window to close");
+            break;
+        }
         case ActId::ClipDelete: {
             std::wstring text = r.copyText;
             g_clip.Remove(text);
@@ -4674,7 +4753,7 @@ enum SetId { S_NONE, S_NAV, S_HOTKEY, S_STARTUP, S_KEEP, S_MONITOR, S_THEME, S_A
              S_WIDTH, S_ROWS_DOWN, S_ROWS_UP, S_POSITION, S_CHIPS, S_PATHS, S_ENGINE, S_CALC, S_CLOCK, S_SETPAGES,
              S_COMMANDS, S_WEBROW, S_ONLINE, S_LEARN, S_LEARN_RESET, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
              S_EVERYTHING, S_EV_GET, S_EV_SCOPE, S_EV_HIDE, S_RESCAN, S_NOTES, S_DATA, S_UPDATE, S_UPDATE_GET,
-             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR };
+             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS };
 struct SetHit {
     D2D1_RECT_F r;
     SetId id;
@@ -5090,6 +5169,7 @@ static void SetPaint() {
         row(0xE823, L"World clock and dates", L"time in tokyo, days until christmas", toggle(S_CLOCK, g_cfg.clock));
         row(0xE713, L"Windows Settings pages", L"Bluetooth, Display, Wi-Fi…", toggle(S_SETPAGES, g_cfg.settingsPages));
         row(0xE7E8, L"Commands", L"Lock, sleep, restart, empty Recycle Bin…", toggle(S_COMMANDS, g_cfg.commands));
+        row(0xE737, L"Open windows", L"Type a window's title or program to switch to it", toggle(S_WINDOWS, g_cfg.windows));
         row(0xE721, L"Search the web row", L"The last row, which searches the web for your text", toggle(S_WEBROW, g_cfg.webRow));
         row(0xE82D, L"Online answers", L"Definitions, Wikipedia and exchange rates (sends the word you type)",
             toggle(S_ONLINE, g_cfg.onlineAnswers));
@@ -5308,6 +5388,7 @@ static void SetClick(float x, float y) {
         case S_SETPAGES: flip(L"SettingsPages", g_cfg.settingsPages); break;
         case S_COMMANDS: flip(L"Commands", g_cfg.commands); break;
         case S_WEBROW: flip(L"WebRow", g_cfg.webRow); break;
+        case S_WINDOWS: flip(L"OpenWindows", g_cfg.windows); break;
         case S_ONLINE: flip(L"OnlineAnswers", g_cfg.onlineAnswers); break;
         case S_LEARN: flip(L"Learn", g_cfg.learn); break;
         case S_CLIP_KEEP: {
@@ -5896,6 +5977,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool current = job->card && AnswerKey(g_text) == job->key;
             delete job;
             if (current) RefreshKeep();
+            return 0;
+        }
+        case WM_APP_WINDOWS: {
+            auto* v = (std::vector<WinList::Win>*)lp;
+            g_winListing = false;
+            g_windows.clear();
+            for (auto& w : *v) g_windows.push_back({w, MakeWordIndex(w.title), MakeWordIndex(w.app)});
+            delete v;
+            if (!Trim(g_text).empty()) RefreshKeep();
             return 0;
         }
         case WM_APP_PVIMAGE:
