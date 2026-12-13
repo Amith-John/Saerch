@@ -244,6 +244,14 @@ static std::wstring UrlEncode(const std::wstring& s) {
 
 enum class ThemePref { System, Light, Dark };
 
+// A Quick Key: a short keyword that opens something, with {q} standing for the text typed after
+// it. Defined in settings.ini under [QuickKeys] as  keyword=target | name
+struct QuickKey {
+    std::wstring key;     // folded, no spaces ("gh")
+    std::wstring target;  // URL, file, folder or app link ("https://github.com/search?q={q}")
+    std::wstring title;   // shown on the row ("Search GitHub")
+};
+
 struct Config {
     UINT hotMods = MOD_ALT;
     UINT hotVk = VK_SPACE;
@@ -278,6 +286,7 @@ struct Config {
     bool windows = true;        // open windows in results (switch to them)
     bool bookmarks = true;      // Chrome, Edge and Brave bookmarks in results
     bool contents = true;       // search inside files with the Windows Search index
+    std::vector<QuickKey> quickKeys;
 };
 
 struct AccentDef {
@@ -455,6 +464,39 @@ static void LoadConfig() {
     c.windows = flag(L"OpenWindows", true);
     c.bookmarks = flag(L"Bookmarks", true);
     c.contents = flag(L"SearchContents", true);
+    // Quick Keys: a few examples are written once, so the section is there to edit.
+    if (IniGet(L"QuickKeysAdded", L"0") != L"1") {
+        wchar_t probe[8] = {};
+        if (!GetPrivateProfileSectionW(L"QuickKeys", probe, 8, g_iniPath.c_str()))
+            WritePrivateProfileSectionW(L"QuickKeys",
+                                        L"; keyword=what to open | name. {q} is what you type after the keyword (\"gh saerch\")\0"
+                                        L"gh=https://github.com/search?q={q} | Search GitHub\0"
+                                        L"maps=https://www.google.com/maps/search/{q} | Google Maps\0"
+                                        L"tr=https://translate.google.com/?sl=auto&tl=en&text={q} | Translate\0"
+                                        L"dl=%USERPROFILE%\\Downloads | Downloads folder\0",
+                                        g_iniPath.c_str());
+        WritePrivateProfileStringW(L"Launcher", L"QuickKeysAdded", L"1", g_iniPath.c_str());
+    }
+    {
+        std::vector<wchar_t> buf(32768);
+        DWORD n = GetPrivateProfileSectionW(L"QuickKeys", buf.data(), (DWORD)buf.size(), g_iniPath.c_str());
+        for (const wchar_t* p = buf.data(); p < buf.data() + n && *p; p += wcslen(p) + 1) {
+            std::wstring line = Trim(p);
+            size_t eq = line.find(L'=');
+            if (line.empty() || line[0] == L';' || eq == std::wstring::npos) continue;
+            QuickKey k;
+            k.key = Fold(Trim(line.substr(0, eq)));
+            std::wstring v = Trim(line.substr(eq + 1));
+            size_t bar = v.find(L" | ");
+            k.target = Trim(bar == std::wstring::npos ? v : v.substr(0, bar));
+            k.title = bar == std::wstring::npos ? L"" : Trim(v.substr(bar + 3));
+            if (k.key.empty() || k.key.find(L' ') != std::wstring::npos || k.target.empty()) continue;
+            wchar_t ex[2048];  // %USERPROFILE% and friends
+            if (ExpandEnvironmentStringsW(k.target.c_str(), ex, 2048)) k.target = ex;
+            if (k.title.empty()) k.title = k.target;
+            c.quickKeys.push_back(std::move(k));
+        }
+    }
     c.evScope = Fold(IniGet(L"EverythingScope", L"PC")) == L"folders" ? 1 : 0;
     c.evHideSystem = flag(L"EverythingHideSystem", true);
     {
@@ -820,7 +862,7 @@ static WordIndex MakeWordIndex(const std::wstring& text) {
 // Results
 // ---------------------------------------------------------------------------------------------
 
-enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action, Clip, Window, Bookmark };
+enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action, Clip, Window, Bookmark, QuickKey };
 
 struct Result {
     Kind kind = Kind::App;
@@ -1282,6 +1324,42 @@ static void CollectResults() {
     std::wstring q = Fold(raw);
     std::vector<std::wstring> tokens = SplitSpaces(q);
 
+    // Quick Keys: "gh saerch" -> github.com/search?q=saerch. The row leads; the normal search still runs.
+    for (auto& k : g_cfg.quickKeys) {
+        if (q != k.key && q.rfind(k.key + L" ", 0) != 0) continue;
+        std::wstring rest = Trim(raw.substr(std::min(raw.size(), k.key.size())));
+        bool takesText = k.target.find(L"{q}") != std::wstring::npos;
+        Result r;
+        r.kind = Kind::QuickKey;
+        r.glyph = 0xE765;
+        r.key = L"qk:" + k.key;
+        if (takesText && rest.empty()) {
+            r.title = k.title + L"…";
+            r.subtitle = L"Type what to look for after \u201C" + k.key + L"\u201D";
+            r.target = L"fill|" + k.key + L" ";
+            r.group = L"bare";  // just the keyword so far: apps named like it stay on top
+        } else {
+            std::wstring t = k.target;
+            if (takesText) {
+                bool url = t.find(L"://") != std::wstring::npos || Fold(t).rfind(L"mailto:", 0) == 0;
+                std::wstring v = rest;
+                if (url) {
+                    v = UrlEncode(rest);
+                    if (Fold(t).rfind(L"mailto:", 0) == 0)  // mail apps want %20, not +
+                        for (size_t at; (at = v.find(L'+')) != std::wstring::npos;) v.replace(at, 1, L"%20");
+                }
+                for (size_t at; (at = t.find(L"{q}")) != std::wstring::npos;) t.replace(at, 3, v);
+            }
+            r.title = takesText ? rest : k.title;
+            r.subtitle = takesText ? k.title : L"Quick Key";
+            r.detail = t;
+            r.target = t;
+        }
+        r.copyText = r.target.rfind(L"fill|", 0) == 0 ? k.key : r.target;
+        g_results.push_back(std::move(r));
+        break;
+    }
+
     // Calculator and unit conversion
     Calc::Result cr;
     if (g_cfg.calc) cr = Calc::Evaluate(raw, Calc::SystemLocale(), g_calcCtx);
@@ -1568,10 +1646,12 @@ static void GroupResults() {
                    IsContentPrefix(Fold(Trim(g_text)));
     int few = focused ? 60 : 4;
 
+    section([](const Result& r) { return r.kind == Kind::QuickKey && r.group != L"bare"; }, L"Quick Key", 1);
     // Instant answers lead: Calculator, Currency, World Clock or Date.
     for (int i = 0; i < (int)in.size(); i++)
         if (!used[i] && in[i].kind == Kind::Calc) take(i, in[i].group.empty() ? L"Calculator" : in[i].group);
     section(isApp, L"Applications", focused ? 200 : 7);
+    section([](const Result& r) { return r.kind == Kind::QuickKey; }, L"Quick Key", 1);
     {  // open windows, best match first
         std::vector<int> idx;
         for (int i = 0; i < (int)in.size(); i++)
@@ -3168,6 +3248,7 @@ static void DoLaunch(LaunchJob* job) {
         case Kind::Url:
         case Kind::Answer:
         case Kind::Bookmark:
+        case Kind::QuickKey:
             ShellExecuteW(nullptr, L"open", r.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case Kind::File: {
@@ -3214,6 +3295,10 @@ static void Activate(int i, LaunchHow how) {
     if (r.kind == Kind::Action) {
         std::wstring cmd = r.target;
         if (DoActionCommand(cmd)) HideLauncher();
+        return;
+    }
+    if (r.kind == Kind::QuickKey && r.target.rfind(L"fill|", 0) == 0) {
+        DoActionCommand(r.target);  // puts "gh " in the bar, ready for the search words
         return;
     }
     if (r.kind == Kind::Clip) {
@@ -3294,6 +3379,10 @@ static std::vector<Action> BuildActions(const Result& r) {
             a.push_back({ActId::Open, r.kind == Kind::Url ? L"Open in browser" : L"Search the web", {L"↵"}, 0xE774});
             a.push_back({ActId::CopyUrl, L"Copy link", {}, 0xE71B});
             a.push_back({ActId::CopyName, L"Copy text", {L"Ctrl", L"C"}, 0xE8C8});
+            break;
+        case Kind::QuickKey:
+            a.push_back({ActId::Open, L"Open", {L"↵"}, 0xE765});
+            if (r.target.rfind(L"fill|", 0) != 0) a.push_back({ActId::CopyUrl, L"Copy link", {}, 0xE71B});
             break;
         case Kind::Bookmark:
             a.push_back({ActId::Open, L"Open in browser", {L"↵"}, 0xE774});
@@ -3576,6 +3665,12 @@ static bool OnKey(WPARAM vk) {
             }
             return true;
         case VK_TAB:
+            if (n && g_results[g_sel].kind == Kind::QuickKey) {  // "gh" + Tab -> "gh "
+                g_text = g_results[g_sel].key.substr(3) + L" ";
+                g_caret = g_anchor = (int)g_text.size();
+                Refresh();
+                return true;
+            }
             // Autocomplete with the selected result's name.
             if (n && g_results[g_sel].kind != Kind::Web && g_results[g_sel].kind != Kind::Calc && g_results[g_sel].kind != Kind::Clip) {
                 g_text = g_results[g_sel].title;
@@ -4964,7 +5059,7 @@ enum SetId { S_NONE, S_NAV, S_HOTKEY, S_STARTUP, S_KEEP, S_MONITOR, S_THEME, S_A
              S_WIDTH, S_ROWS_DOWN, S_ROWS_UP, S_POSITION, S_CHIPS, S_PATHS, S_ENGINE, S_CALC, S_CLOCK, S_SETPAGES,
              S_COMMANDS, S_WEBROW, S_ONLINE, S_LEARN, S_LEARN_RESET, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
              S_EVERYTHING, S_EV_GET, S_EV_SCOPE, S_EV_HIDE, S_RESCAN, S_NOTES, S_DATA, S_UPDATE, S_UPDATE_GET,
-             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS, S_BOOKMARKS, S_CONTENTS };
+             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS, S_BOOKMARKS, S_CONTENTS, S_QK_EDIT };
 struct SetHit {
     D2D1_RECT_F r;
     SetId id;
@@ -5393,6 +5488,15 @@ static void SetPaint() {
             auto reset = button(S_LEARN_RESET, L"Reset", 20);
             row(0xE894, L"Forget what I've opened", L"Clears the learned ranking", reset.second);
         }
+        head(L"Quick Keys");
+        {
+            std::wstring list;
+            for (auto& k : g_cfg.quickKeys) list += (list.empty() ? L"" : L",  ") + k.key;
+            auto edit = button(S_QK_EDIT, L"Edit…", 20);
+            row(0xE765, L"Quick Keys", list.empty() ? L"None yet. Add keyword=link lines under [QuickKeys] in settings.ini"
+                                                    : L"Type a keyword, a space and your text: " + list,
+                edit.second);
+        }
         head(L"Clipboard");
         row(0xE77F, L"Clipboard history", L"Ctrl+5 lists what you copied. Password managers' copies are skipped",
             segmented(S_CLIP_KEEP, {L"Off", L"30 min", L"8 hours", L"7 days"}, g_cfg.clipKeep), 420);
@@ -5648,6 +5752,7 @@ static void SetClick(float x, float y) {
             break;
         case S_EVERYTHING: flip(L"UseEverything", g_cfg.everything); break;
         case S_CONTENTS: flip(L"SearchContents", g_cfg.contents); break;
+        case S_QK_EDIT: ShellExecuteW(nullptr, L"open", g_iniPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
         case S_EV_GET:
             GetEverything();
             SetTimer(g_setHwnd, 1, 2000, nullptr);  // repaint the status once it has started
