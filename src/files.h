@@ -310,6 +310,60 @@ inline Filter ParseFilter(const std::wstring& text) {
     return f;
 }
 
+// Spotlight-style plain English for dates: "report from last week" -> "report date:week",
+// "photos from yesterday" -> "kind:image date:yesterday". The date phrase must end the text and
+// follow "from", "modified", "edited", "changed" or "since", so ordinary searches are untouched.
+// Returns "" when the text has no such phrase.
+inline std::wstring Natural(const std::wstring& text) {
+    std::vector<std::wstring> w;
+    {
+        std::wstring cur;
+        for (wchar_t c : text + L" ") {
+            if (c == L' ' || c == L'\t') {
+                if (!cur.empty()) w.push_back(cur), cur.clear();
+            } else cur += (wchar_t)towlower(c);
+        }
+    }
+    if (w.size() < 3) return L"";
+    static const std::pair<std::vector<std::wstring>, const wchar_t*> dates[] = {
+        {{L"today"}, L"today"},          {{L"yesterday"}, L"yesterday"},
+        {{L"this", L"week"}, L"week"},   {{L"last", L"week"}, L"week"},   {{L"past", L"week"}, L"week"},
+        {{L"this", L"month"}, L"month"}, {{L"last", L"month"}, L"month"}, {{L"past", L"month"}, L"month"},
+        {{L"this", L"year"}, L"year"},   {{L"last", L"year"}, L"year"},   {{L"past", L"year"}, L"year"},
+    };
+    const wchar_t* date = nullptr;
+    size_t cut = 0;  // index of the intro word
+    for (auto& d : dates) {
+        size_t n = d.first.size();
+        if (w.size() < n + 2) continue;
+        if (!std::equal(d.first.begin(), d.first.end(), w.end() - n)) continue;
+        const std::wstring& intro = w[w.size() - n - 1];
+        if (intro == L"from" || intro == L"modified" || intro == L"edited" || intro == L"changed" || intro == L"since") {
+            date = d.second;
+            cut = w.size() - n - 1;
+            break;
+        }
+    }
+    if (!date) return L"";
+    static const std::pair<const wchar_t*, const wchar_t*> kinds[] = {
+        {L"documents", L"doc"},      {L"document", L"doc"},    {L"docs", L"doc"},       {L"pdfs", L"pdf"},
+        {L"pdf", L"pdf"},            {L"images", L"image"},    {L"photos", L"image"},   {L"pictures", L"image"},
+        {L"pics", L"image"},         {L"screenshots", L"image"}, {L"videos", L"video"}, {L"movies", L"video"},
+        {L"spreadsheets", L"sheet"}, {L"sheets", L"sheet"},    {L"presentations", L"slides"}, {L"slides", L"slides"},
+        {L"music", L"audio"},        {L"songs", L"audio"},     {L"folders", L"folder"}, {L"files", L"file"},
+    };
+    std::wstring out;
+    size_t start = 0;
+    for (auto& k : kinds)
+        if (w[0] == k.first) {
+            out = std::wstring(L"kind:") + k.second;
+            start = 1;
+            break;
+        }
+    for (size_t i = start; i < cut; i++) out += (out.empty() ? L"" : L" ") + w[i];
+    return out + L" date:" + date;
+}
+
 inline bool PassesFilter(const Filter& f, std::wstring_view lowerName, bool isDir, ULONGLONG size, ULONGLONG mtime) {
     if (!f.ext.empty()) {
         if (isDir || lowerName.size() <= f.ext.size() + 1) return false;

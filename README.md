@@ -20,14 +20,14 @@ Windows SmartScreen may warn because the app isn't code-signed: choose **More in
 
 | Key | Action |
 | --- | --- |
-| Type | Search apps, files and folders, Windows Settings, commands, maths, conversions, quick answers and the web |
+| Type | Search apps, open windows, bookmarks, files and folders (by name and by the words inside them), Windows Settings, commands, maths, conversions, quick answers and the web |
 | ` (empty bar) | Search files only; Backspace goes back to everything |
 | ↑ / ↓, PgUp / PgDn | Move the selection |
 | Ctrl+↑ / Ctrl+↓ | Jump to the previous / next section |
 | Enter | Open the selected result (for an answer, copy it) |
 | Ctrl+K | Actions for the selected result: run as admin, Quick Look, open with, show in Explorer, copy path, properties… |
 | Ctrl+Y or Shift+Space | Quick Look with the free QuickLook app, or the built-in preview when it is not running |
-| Ctrl+1 / 2 / 3 / 4 | All / Applications / Files / Actions (or click the round buttons on the bar) |
+| Ctrl+1 / 2 / 3 / 4 / 5 | All / Applications / Files / Actions / Clipboard (or click the round buttons on the bar) |
 | Hold Alt | Show file paths and row numbers |
 | Alt+1 … Alt+9 | Open that row |
 | Alt+Enter | Properties |
@@ -39,7 +39,7 @@ Windows SmartScreen may warn because the app isn't code-signed: choose **More in
 | Drag a row | Drop the file or app somewhere else |
 | Esc | Clear the text, then close |
 
-Results are grouped like Spotlight: **Applications** first, then each kind of file in its own section (Folders, PDF Documents, Images…), then Settings, Commands and the web. With a category selected and nothing typed, the bar lists everything in it (all apps A–Z, your newest files, all actions).
+Results are grouped like Spotlight: **Applications** first, then **Open Windows** and **Bookmarks**, then each kind of file in its own section (Folders, PDF Documents, Images…), then **Documents containing** what you typed, then Settings, Commands and the web. With a category selected and nothing typed, the bar lists everything in it (all apps A–Z, your newest files, all actions).
 
 ### Files
 
@@ -53,7 +53,17 @@ Your Desktop, Documents, Downloads, Pictures, Music, Videos and OneDrive folders
 | `size:` | `size:>10mb`, `size:<100kb` |
 | `date:` | `date:today`, `date:week`, `date:month`, `date:>2026-01-01` |
 
+Plain English works for dates. `report from last week`, `photos from yesterday`, `notes modified this month` and `documents edited today` become the filters above. The date phrase goes at the end, after `from`, `modified`, `edited`, `changed` or `since`.
+
 A kind prefix searches just that kind. Aliases work too. `doc`, `docs` and `word` mean Word documents. `xls`, `excel`, `sheet` and `sheets` mean spreadsheets. `ppt`, `slides` and `powerpoint` mean presentations. `img`, `image`, `images`, `photo`, `photos`, `pic` and `pics` mean images. `video`, `videos` and `movie` mean movies. `audio`, `music` and `song` mean music. `folder`, `folders` and `dir` mean folders. `txt` and `text` mean text. `zip` and `archive` mean archives. `file` and `files` mean any file. A prefix on its own, such as `pdf:`, lists that kind, newest first. The prefixes can be combined with the filters above, for example `pdf: report size:>2mb date:week`.
+
+### Inside files
+
+Saerch also finds documents by the words inside them, using the Windows Search index (the one File Explorer's search box uses, so nothing extra is installed). It asks the index once you pause typing and lists those files in their own **Documents containing “…”** section near the end, so the rows above never move. `content: words` (or `in: words`) searches only inside files. It covers your user folder and any extra folders you add. Turn it off in Settings → Files, which also shows whether Windows Search is running.
+
+Words must match whole words, except the last one, which may still be half typed. Folders full of program files (`node_modules`, `.git`, `AppData` and similar) are left out.
+
+Windows only knows a PDF's text if the PDF filter installed on your PC could read it, and many can't (PaperPort's, for example, misses most PDFs). So Saerch also reads the text of your PDFs itself: after each file scan, a low-priority background pass reads new or changed PDFs (up to 40 MB each) into `pdftext.bin` in your data folder. Each PDF is read once, and again only when it changes. Scanned PDFs (pictures of pages) and password-protected ones have no text to read. Turn this off with **Read PDFs** in Settings → Files, which also deletes `pdftext.bin`.
 
 ### Preview
 
@@ -76,6 +86,26 @@ Quick Look (Ctrl+Y or Shift+Space) opens the free QuickLook app as a full-window
 
 Definitions, Wikipedia and exchange rates need the internet and send only the word or topic you typed. Turn them off in Settings.
 
+### Open windows and bookmarks
+
+Type part of a window's title or its program's name (`excel`, `budget.xlsx`, `chrome`) to see your **Open Windows**. Enter switches to the window, and Ctrl+K can close it. Bookmarks from Chrome, Edge and Brave appear under **Bookmarks** when their title or site matches (`github`, `docs.google`). Saerch reads the browsers' Bookmarks files on this PC and re-reads them when they change. Only web links are listed. Both can be turned off in Settings → Search.
+
+### Clipboard history
+
+Ctrl+5 (or the clipboard button on the bar, or `clip:` followed by words) lists the text you copied, newest first. Type to filter it. Enter pastes the item into the window you were using, Ctrl+C just copies it, and Ctrl+K can remove it from the history. Saerch keeps the last 100 copies for 8 hours by default; choose Off, 30 minutes, 8 hours or 7 days in Settings → Search, which can also clear it. Copies that apps mark as private, such as passwords from a password manager, are never stored. The history is kept in `clipboard.tsv` in your data folder.
+
+### Quick Keys
+
+A Quick Key is a short keyword for something you open often. Type the keyword, a space and your text: `gh saerch` searches GitHub, `tr bonjour` translates, `maps coffee` searches Google Maps, and `dl` opens your Downloads folder. Tab after a keyword adds the space for you. Edit them under `[QuickKeys]` in `settings.ini` (Settings → Search → Quick Keys → Edit…), one per line:
+
+```ini
+[QuickKeys]
+gh=https://github.com/search?q={q} | Search GitHub
+dl=%USERPROFILE%\Downloads | Downloads folder
+```
+
+`{q}` is replaced by the text you type after the keyword. A target can be a web address, a `mailto:` or `ms-settings:` link, a file, a folder or a program.
+
 ### Actions
 
 - **Timer:** `timer 10m tea`, `5 min timer`, `timer` lists running timers (Enter cancels one)
@@ -97,13 +127,13 @@ Right-click the tray icon and choose **Settings…**, open **Saerch Settings** f
 
 - **General:** the shortcut, start with Windows, remember the last search, which screen the bar opens on.
 - **Appearance:** System, Light or Dark theme; accent colour (Windows' own or eight presets); Mica background and tint strength; animations; bar width, number of rows shown, position, the category buttons, always showing file paths.
-- **Search:** web search engine; which result types appear (calculator and currency, world clock and dates, Windows Settings pages, commands, the web row); online answers; learning from what you open, and resetting it.
-- **Files:** file search and extra folders; Everything status, scope and hiding system files; rescanning.
+- **Search:** web search engine; which result types appear (calculator and currency, world clock and dates, Windows Settings pages, commands, open windows, browser bookmarks, the web row); online answers; learning from what you open, and resetting it; Quick Keys; clipboard history and clearing it.
+- **Files:** file search and extra folders; searching inside files and whether Windows Search is running; reading PDFs; Everything status, scope and hiding system files; rescanning.
 - **About:** version, check for updates, the project page, your data folder, and resetting all settings.
 
 `Saerch.exe --settings` opens Settings directly; `--quit` closes a running copy.
 
-Everything is stored in `%APPDATA%\Saerch`: `settings.ini`, `learned.tsv` (what you pick for each search), `reminders.tsv`, `notes.md` and `rates.json`.
+Everything is stored in `%APPDATA%\Saerch`: `settings.ini`, `learned.tsv` (what you pick for each search), `reminders.tsv`, `notes.md`, `rates.json`, `clipboard.tsv` (clipboard history, when it is on) and `pdftext.bin` (the text of your PDFs, when Read PDFs is on).
 
 ## Building
 

@@ -56,6 +56,11 @@
 #include "when.h"
 #include "files.h"
 #include "pdfrender.h"
+#include "clipboard.h"
+#include "winlist.h"
+#include "bookmarks.h"
+#include "contents.h"
+#include "pdftext.h"
 
 // ---------------------------------------------------------------------------------------------
 // Constants and small helpers
@@ -81,6 +86,7 @@ enum : UINT {
     WM_APP_SETTINGS,  // "Saerch.exe --settings" while it is already running
 };
 enum { HOTKEY_ID = 1, TIMER_CARET = 1, TIMER_ANIM = 2, TIMER_REINDEX = 3, TIMER_CTRL = 4 };
+enum { TIMER_CLIP = 9, TIMER_PASTE = 10 };  // clipboard history: read a new copy, paste a picked one
 enum { TRAY_OPEN = 100, TRAY_STARTUP, TRAY_REINDEX, TRAY_SETTINGS, TRAY_EXIT };
 
 // macOS Tahoe Spotlight proportions (in DIPs, which match macOS points): a 52-pt capsule search
@@ -239,6 +245,14 @@ static std::wstring UrlEncode(const std::wstring& s) {
 
 enum class ThemePref { System, Light, Dark };
 
+// A Quick Key: a short keyword that opens something, with {q} standing for the text typed after
+// it. Defined in settings.ini under [QuickKeys] as  keyword=target | name
+struct QuickKey {
+    std::wstring key;     // folded, no spaces ("gh")
+    std::wstring target;  // URL, file, folder or app link ("https://github.com/search?q={q}")
+    std::wstring title;   // shown on the row ("Search GitHub")
+};
+
 struct Config {
     UINT hotMods = MOD_ALT;
     UINT hotVk = VK_SPACE;
@@ -268,6 +282,13 @@ struct Config {
     // Everything
     int evScope = 0;            // 0 whole PC, 1 only the folders above
     bool evHideSystem = true;   // leave out Windows, Program Files, AppData and the Recycle Bin
+    // Clipboard history: 0 off, 1 30 minutes, 2 8 hours, 3 7 days (Clip::RetentionSecs)
+    int clipKeep = 2;
+    bool windows = true;        // open windows in results (switch to them)
+    bool bookmarks = true;      // Chrome, Edge and Brave bookmarks in results
+    bool contents = true;       // search inside files with the Windows Search index
+    bool readPdfs = true;       // read PDF text ourselves too (pdftext.h), for PDFs the index can't read
+    std::vector<QuickKey> quickKeys;
 };
 
 struct AccentDef {
@@ -376,7 +397,14 @@ static void LoadConfig() {
             "WorldClock=1\r\n"
             "SettingsPages=1\r\n"
             "Commands=1\r\n"
-            "WebRow=1\r\n";
+            "WebRow=1\r\n"
+            "OpenWindows=1\r\n"
+            "; Bookmarks from Chrome, Edge and Brave (read from their Bookmarks files on this PC)\r\n"
+            "Bookmarks=1\r\n"
+            "; Search inside files with the Windows Search index (what File Explorer's search uses)\r\n"
+            "SearchContents=1\r\n"
+            "; Clipboard history (Ctrl+5): Off, 30min, 8h or 7days. Private copies (password managers) are skipped\r\n"
+            "ClipboardHistory=8h\r\n";
         HANDLE f = CreateFileW(g_iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
             DWORD w;
@@ -435,8 +463,49 @@ static void LoadConfig() {
     c.settingsPages = flag(L"SettingsPages", true);
     c.commands = flag(L"Commands", true);
     c.webRow = flag(L"WebRow", true);
+    c.windows = flag(L"OpenWindows", true);
+    c.bookmarks = flag(L"Bookmarks", true);
+    c.contents = flag(L"SearchContents", true);
+    c.readPdfs = flag(L"ReadPdfs", true);
+    // Quick Keys: a few examples are written once, so the section is there to edit.
+    if (IniGet(L"QuickKeysAdded", L"0") != L"1") {
+        wchar_t probe[8] = {};
+        if (!GetPrivateProfileSectionW(L"QuickKeys", probe, 8, g_iniPath.c_str()))
+            WritePrivateProfileSectionW(L"QuickKeys",
+                                        L"; keyword=what to open | name. {q} is what you type after the keyword (\"gh saerch\")\0"
+                                        L"gh=https://github.com/search?q={q} | Search GitHub\0"
+                                        L"maps=https://www.google.com/maps/search/{q} | Google Maps\0"
+                                        L"tr=https://translate.google.com/?sl=auto&tl=en&text={q} | Translate\0"
+                                        L"dl=%USERPROFILE%\\Downloads | Downloads folder\0",
+                                        g_iniPath.c_str());
+        WritePrivateProfileStringW(L"Launcher", L"QuickKeysAdded", L"1", g_iniPath.c_str());
+    }
+    {
+        std::vector<wchar_t> buf(32768);
+        DWORD n = GetPrivateProfileSectionW(L"QuickKeys", buf.data(), (DWORD)buf.size(), g_iniPath.c_str());
+        for (const wchar_t* p = buf.data(); p < buf.data() + n && *p; p += wcslen(p) + 1) {
+            std::wstring line = Trim(p);
+            size_t eq = line.find(L'=');
+            if (line.empty() || line[0] == L';' || eq == std::wstring::npos) continue;
+            QuickKey k;
+            k.key = Fold(Trim(line.substr(0, eq)));
+            std::wstring v = Trim(line.substr(eq + 1));
+            size_t bar = v.find(L" | ");
+            k.target = Trim(bar == std::wstring::npos ? v : v.substr(0, bar));
+            k.title = bar == std::wstring::npos ? L"" : Trim(v.substr(bar + 3));
+            if (k.key.empty() || k.key.find(L' ') != std::wstring::npos || k.target.empty()) continue;
+            wchar_t ex[2048];  // %USERPROFILE% and friends
+            if (ExpandEnvironmentStringsW(k.target.c_str(), ex, 2048)) k.target = ex;
+            if (k.title.empty()) k.title = k.target;
+            c.quickKeys.push_back(std::move(k));
+        }
+    }
     c.evScope = Fold(IniGet(L"EverythingScope", L"PC")) == L"folders" ? 1 : 0;
     c.evHideSystem = flag(L"EverythingHideSystem", true);
+    {
+        std::wstring k = Fold(IniGet(L"ClipboardHistory", L"8h"));
+        c.clipKeep = k == L"off" || k == L"0" ? 0 : k == L"30min" ? 1 : k == L"7days" ? 3 : 2;
+    }
     g_cfg = c;
 }
 
@@ -796,7 +865,7 @@ static WordIndex MakeWordIndex(const std::wstring& text) {
 // Results
 // ---------------------------------------------------------------------------------------------
 
-enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action };
+enum class Kind { App, Setting, Command, Calc, Web, Url, Answer, File, Action, Clip, Window, Bookmark, QuickKey };
 
 struct Result {
     Kind kind = Kind::App;
@@ -814,6 +883,7 @@ struct Result {
     bool destructive = false;
     std::wstring body;      // answer cards: the definition or summary
     std::wstring source;    // answer cards: "Dictionary" / "Wikipedia"
+    bool content = false;   // a file found by the words inside it (Windows Search index)
 };
 
 // ---- Quick answers state ----------------------------------------------------------------------
@@ -831,8 +901,37 @@ static double g_fileIndexAt = -1e9;
 static std::wstring g_evFor;                       // Everything search the items below answer
 static std::vector<Files::EvItem> g_evItems;
 static std::wstring g_evAsked;                     // last search sent to Everything
-static int g_category = 0;                         // 0 All, 1 Apps, 2 Files, 3 Actions (Ctrl+1-4)
-static const wchar_t* kCategoryNames[] = {L"All", L"Applications", L"Files", L"Actions"};
+static int g_category = 0;                         // 0 All, 1 Apps, 2 Files, 3 Actions, 4 Clipboard (Ctrl+1-5)
+static const wchar_t* kCategoryNames[] = {L"All", L"Applications", L"Files", L"Actions", L"Clipboard"};
+// ---- Clipboard history state ------------------------------------------------------------------
+static Clip::History g_clip;
+static HWND g_prevFg = nullptr;  // the window that was in front before the bar opened (for pasting)
+static std::wstring ClipPath() { return DataDir() + L"\\clipboard.tsv"; }
+static bool ClipOn() { return g_cfg.clipKeep > 0; }
+static void CollectClips(const std::wstring& query);
+// ---- Open windows state -----------------------------------------------------------------------
+struct OpenWin {
+    WinList::Win w;
+    WordIndex title, app;  // prepared once when the list arrives, so typing only compares
+};
+static std::vector<OpenWin> g_windows;
+static std::atomic<bool> g_winListing{false};
+enum : UINT { WM_APP_WINDOWS = WM_APP + 46 };
+// ---- Bookmarks state --------------------------------------------------------------------------
+struct BmEntry {
+    Bookmarks::Item it;
+    WordIndex title;
+    std::wstring host;  // folded, "github.com"
+};
+struct BmLoad {
+    std::wstring stamp;
+    std::vector<BmEntry> items;
+};
+static std::vector<BmEntry> g_bookmarks;
+static std::wstring g_bmStamp;          // which files (and versions) g_bookmarks came from
+static std::atomic<bool> g_bmLoading{false};
+static double g_bmCheckedAt = -1e9;
+enum : UINT { WM_APP_BOOKMARKS = WM_APP + 47 };
 static void StartFileIndex();
 static void AskEverything(const std::wstring& search, bool newestFirst);
 static void CollectBrowse();
@@ -998,7 +1097,8 @@ static std::wstring AnswerKey(const std::wstring& raw) {
 }
 
 // Actions panel (Ctrl+K), in the spirit of Raycast's action menu.
-enum class ActId { Open, Admin, Location, Properties, CopyPath, CopyName, CopyResult, CopyUrl, Uninstall, QuickLook, OpenWith };
+enum class ActId { Open, Admin, Location, Properties, CopyPath, CopyName, CopyResult, CopyUrl, Uninstall, QuickLook, OpenWith,
+                   ClipDelete, CloseWindow };
 struct Action {
     ActId id;
     std::wstring name;
@@ -1083,6 +1183,85 @@ static bool LooksLikeUrl(const std::wstring& t) {
     return true;
 }
 
+// ---- Search inside files (Windows Search index) ----------------------------------------------
+// The SQL for the current text is also the cache key. Results arrive on WM_APP_CONTENT after a
+// short pause in typing, and are listed in their own section near the end.
+static std::unordered_map<std::wstring, std::shared_ptr<std::vector<Contents::Hit>>> g_contentCache;  // null = in flight
+static std::wstring g_contentWanted;  // SQL the current text asks for
+static std::wstring g_contentLabel;   // the words, for the section header
+static std::atomic<int> g_contentJobs{0};
+enum : UINT { WM_APP_CONTENT = WM_APP + 48 };
+enum { TIMER_CONTENT = 11 };
+
+// The text with plain-English dates turned into filters ("report from last week" -> "report date:week").
+static std::wstring EffectiveText() {
+    std::wstring raw = Trim(g_text);
+    std::wstring nat = Files::Natural(raw);
+    return nat.empty() ? raw : nat;
+}
+
+static bool IsContentPrefix(const std::wstring& folded) {
+    return folded.rfind(L"content:", 0) == 0 || folded.rfind(L"in:", 0) == 0;
+}
+
+// What the current text asks to find inside files; false when it shouldn't search inside files.
+static bool ContentRequest(Contents::Request& rq, std::wstring* label) {
+    if (!g_cfg.files || !g_cfg.contents || g_category == 1 || g_category == 3 || g_category == 4) return false;
+    std::wstring raw = Trim(g_text);
+    if (raw.empty() || raw[0] == L'?') return false;
+    std::wstring f = Fold(raw);
+    for (auto& e : kEngines)
+        if (f.rfind(e.prefix, 0) == 0) return false;
+    if (f.rfind(L"clip:", 0) == 0) return false;
+    if (IsContentPrefix(f)) {
+        rq.words = SplitSpaces(Trim(f.substr(f.find(L':') + 1)));
+    } else {
+        Files::Filter ff = Files::ParseFilter(EffectiveText());
+        rq.words = SplitSpaces(Fold(ff.name));
+        rq.after = ff.after, rq.before = ff.before, rq.ext = ff.ext, rq.kind = ff.kind;
+    }
+    size_t letters = 0;
+    for (auto& w : rq.words) letters += w.size();
+    if (letters < 3) return false;
+    static const std::wstring profile = KnownFolder(FOLDERID_Profile);
+    rq.scopes.push_back(profile);
+    for (auto& x : g_cfg.extraFolders)
+        if (_wcsnicmp(x.c_str(), profile.c_str(), profile.size()) != 0) rq.scopes.push_back(x);
+    if (label) {
+        label->clear();
+        for (auto& w : rq.words) *label += (label->empty() ? L"" : L" ") + w;
+    }
+    return true;
+}
+
+// The index query for the current text (also the cache key), or "" when there is none.
+static std::wstring ContentSql(std::wstring* label = nullptr) {
+    Contents::Request rq;
+    return ContentRequest(rq, label) ? Contents::BuildSql(rq) : L"";
+}
+
+// Adds the index's answer for the current text, skipping files already listed by name.
+static void AddContentHits() {
+    std::wstring label;
+    std::wstring sql = ContentSql(&label);
+    auto it = sql.empty() ? g_contentCache.end() : g_contentCache.find(sql);
+    if (it == g_contentCache.end() || !it->second) return;
+    g_contentLabel = label;
+    for (auto& h : *it->second) {
+        bool dup = false;
+        for (auto& r : g_results)
+            if (r.kind == Kind::File && _wcsicmp(r.target.c_str(), h.path.c_str()) == 0) {
+                dup = true;
+                break;
+            }
+        if (dup) continue;
+        Result r = FileResult(h.name, h.path, false);
+        r.content = true;
+        r.score = 100;
+        g_results.push_back(std::move(r));
+    }
+}
+
 static void CollectResults() {
     g_actOpen = false;  // the panel belonged to the old selection
     g_actFilter.clear();
@@ -1099,11 +1278,25 @@ static void CollectResults() {
         if (g_category) CollectBrowse();  // a category with no text lists everything in it
         return;
     }
+    // Clipboard history: the Clipboard category (Ctrl+5) or "clip:" searches what you copied.
+    if (g_category == 4 || Fold(raw).rfind(L"clip:", 0) == 0) {
+        CollectClips(g_category == 4 ? raw : Trim(raw.substr(5)));
+        return;
+    }
 
-    // File filters ("kind:pdf report", "ext:docx", "size:>10mb", "date:week") search files only.
-    Files::Filter ff = Files::ParseFilter(raw);
+    // "content:words" (or "in:words") searches only inside files.
+    if (IsContentPrefix(Fold(raw))) {
+        AddContentHits();
+        return;
+    }
+    // File filters ("kind:pdf report", "ext:docx", "size:>10mb", "date:week", or plain English
+    // like "report from last week") search files only.
+    Files::Filter ff = Files::ParseFilter(EffectiveText());
     if (ff.any) {
-        if (g_cfg.files) CollectFiles(ff, Fold(raw), g_results);
+        if (g_cfg.files) {
+            CollectFiles(ff, Fold(raw), g_results);
+            AddContentHits();
+        }
         return;
     }
 
@@ -1138,6 +1331,42 @@ static void CollectResults() {
 
     std::wstring q = Fold(raw);
     std::vector<std::wstring> tokens = SplitSpaces(q);
+
+    // Quick Keys: "gh saerch" -> github.com/search?q=saerch. The row leads; the normal search still runs.
+    for (auto& k : g_cfg.quickKeys) {
+        if (q != k.key && q.rfind(k.key + L" ", 0) != 0) continue;
+        std::wstring rest = Trim(raw.substr(std::min(raw.size(), k.key.size())));
+        bool takesText = k.target.find(L"{q}") != std::wstring::npos;
+        Result r;
+        r.kind = Kind::QuickKey;
+        r.glyph = 0xE765;
+        r.key = L"qk:" + k.key;
+        if (takesText && rest.empty()) {
+            r.title = k.title + L"…";
+            r.subtitle = L"Type what to look for after \u201C" + k.key + L"\u201D";
+            r.target = L"fill|" + k.key + L" ";
+            r.group = L"bare";  // just the keyword so far: apps named like it stay on top
+        } else {
+            std::wstring t = k.target;
+            if (takesText) {
+                bool url = t.find(L"://") != std::wstring::npos || Fold(t).rfind(L"mailto:", 0) == 0;
+                std::wstring v = rest;
+                if (url) {
+                    v = UrlEncode(rest);
+                    if (Fold(t).rfind(L"mailto:", 0) == 0)  // mail apps want %20, not +
+                        for (size_t at; (at = v.find(L'+')) != std::wstring::npos;) v.replace(at, 1, L"%20");
+                }
+                for (size_t at; (at = t.find(L"{q}")) != std::wstring::npos;) t.replace(at, 3, v);
+            }
+            r.title = takesText ? rest : k.title;
+            r.subtitle = takesText ? k.title : L"Quick Key";
+            r.detail = t;
+            r.target = t;
+        }
+        r.copyText = r.target.rfind(L"fill|", 0) == 0 ? k.key : r.target;
+        g_results.push_back(std::move(r));
+        break;
+    }
 
     // Calculator and unit conversion
     Calc::Result cr;
@@ -1318,8 +1547,57 @@ static void CollectResults() {
         g_results.push_back(r);
     }
     for (auto& r : rs) g_results.push_back(std::move(r));
+    // Open windows: a good match on the title or the program's name ("chrome", "excel").
+    if (g_cfg.windows && q.size() >= 2) {
+        for (auto& ow : g_windows) {
+            if (!IsWindow(ow.w.hwnd)) continue;
+            Match mt = MatchText(q, tokens, ow.title.folded, ow.title.starts, ow.title.acronym);
+            Match ma = MatchText(q, tokens, ow.app.folded, ow.app.starts, ow.app.acronym);
+            int score = std::max(mt.score, ma.score);
+            if (score < 600) continue;  // fuzzy hits in long titles are mostly noise
+            Result r;
+            r.kind = Kind::Window;
+            r.glyph = 0xE737;
+            r.title = ow.w.title;
+            r.subtitle = ow.w.app.empty() ? L"Window" : ow.w.app;
+            r.detail = ow.w.exe;
+            r.target = std::to_wstring((unsigned long long)(ULONG_PTR)ow.w.hwnd);
+            r.copyText = ow.w.title;
+            r.key = L"win:" + Fold(ow.w.app);
+            if (mt.score >= ma.score) r.hl = std::move(mt.positions);
+            r.score = score - 100 + LearnBonus(q, r.key);
+            g_results.push_back(std::move(r));
+        }
+    }
+    // Browser bookmarks: a good match on the title or the site ("github", "docs.google").
+    if (g_cfg.bookmarks && q.size() >= 2) {
+        bool oneWord = tokens.size() == 1;
+        for (auto& b : g_bookmarks) {
+            Match m = MatchText(q, tokens, b.title.folded, b.title.starts, b.title.acronym);
+            int score = m.score;
+            if (oneWord && score < 650) {
+                size_t at = b.host.find(q);
+                if (at == 0) score = 700;
+                else if (at != std::wstring::npos && b.host[at - 1] == L'.') score = 650;
+            }
+            if (score < 600) continue;
+            Result r;
+            r.kind = Kind::Bookmark;
+            r.glyph = 0xE734;
+            r.title = b.it.title.empty() ? b.it.url : b.it.title;
+            r.subtitle = Bookmarks::Host(b.it.url);
+            r.detail = b.it.url;
+            r.target = b.it.url;
+            r.copyText = b.it.url;
+            r.key = L"bm:" + b.it.url;
+            if (score == m.score) r.hl = std::move(m.positions);
+            r.score = score - 120 + LearnBonus(q, r.key);
+            g_results.push_back(std::move(r));
+        }
+    }
     // One letter is too vague for files, except when the Files category asks for files only.
     if (g_cfg.files && (q.size() >= 2 || g_category == 2)) CollectFiles(ff, q, g_results);
+    AddContentHits();  // files with these words inside, once the index has answered
     CollectActions(raw, g_results);  // timer, reminder, note, email
     // The web search row is the fallback (unless turned off in Settings).
     if (g_cfg.webRow) {
@@ -1365,22 +1643,42 @@ static void GroupResults() {
     if (g_category)
         for (int i = 0; i < (int)in.size(); i++) {
             const Result& r = in[i];
-            bool keep = g_category == 1 ? isApp(r) : g_category == 2 ? isFile(r) : isAction(r);
+            bool keep = g_category == 1   ? isApp(r) || r.kind == Kind::Window
+                        : g_category == 2 ? isFile(r)
+                        : g_category == 3 ? isAction(r)
+                                          : r.kind == Kind::Clip;
             if (!keep) used[i] = true;
         }
     // A category or a file filter is a request to see more of one kind.
-    bool focused = g_category != 0 || Files::ParseFilter(Trim(g_text)).any || Trim(g_text).empty();
+    bool focused = g_category != 0 || Files::ParseFilter(EffectiveText()).any || Trim(g_text).empty() ||
+                   IsContentPrefix(Fold(Trim(g_text)));
     int few = focused ? 60 : 4;
 
+    section([](const Result& r) { return r.kind == Kind::QuickKey && r.group != L"bare"; }, L"Quick Key", 1);
     // Instant answers lead: Calculator, Currency, World Clock or Date.
     for (int i = 0; i < (int)in.size(); i++)
         if (!used[i] && in[i].kind == Kind::Calc) take(i, in[i].group.empty() ? L"Calculator" : in[i].group);
     section(isApp, L"Applications", focused ? 200 : 7);
+    section([](const Result& r) { return r.kind == Kind::QuickKey; }, L"Quick Key", 1);
+    {  // open windows, best match first
+        std::vector<int> idx;
+        for (int i = 0; i < (int)in.size(); i++)
+            if (!used[i] && in[i].kind == Kind::Window) idx.push_back(i);
+        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return in[a].score > in[b].score; });
+        for (int k = 0; k < (int)idx.size() && k < (focused ? 60 : 4); k++) take(idx[k], k == 0 ? L"Open Windows" : L"");
+    }
     section([](const Result& r) { return r.kind == Kind::Action; }, L"Actions", 6);
+    {  // bookmarks, best match first
+        std::vector<int> idx;
+        for (int i = 0; i < (int)in.size(); i++)
+            if (!used[i] && in[i].kind == Kind::Bookmark) idx.push_back(i);
+        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return in[a].score > in[b].score; });
+        for (int k = 0; k < (int)idx.size() && k < (focused ? 60 : 4); k++) take(idx[k], k == 0 ? L"Bookmarks" : L"");
+    }
     // Each file kind gets its own section, ordered by its best match.
     std::vector<std::pair<std::wstring, int>> kinds;  // group, best score
     for (int i = 0; i < (int)in.size(); i++) {
-        if (used[i] || !isFile(in[i])) continue;
+        if (used[i] || !isFile(in[i]) || in[i].content) continue;
         auto it = std::find_if(kinds.begin(), kinds.end(), [&](auto& k) { return k.first == in[i].group; });
         if (it == kinds.end()) kinds.push_back({in[i].group, in[i].score});
         else it->second = std::max(it->second, in[i].score);
@@ -1390,15 +1688,17 @@ static void GroupResults() {
         // Within a section, best score first.
         std::vector<int> idx;
         for (int i = 0; i < (int)in.size(); i++)
-            if (!used[i] && isFile(in[i]) && in[i].group == g.first) idx.push_back(i);
+            if (!used[i] && isFile(in[i]) && !in[i].content && in[i].group == g.first) idx.push_back(i);
         std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return in[a].score > in[b].score; });
         for (int k = 0; k < (int)idx.size() && k < few; k++) take(idx[k], k == 0 ? g.first : L"");
     }
+    section([](const Result& r) { return r.content; }, L"Documents containing \u201C" + g_contentLabel + L"\u201D", focused ? 60 : 5);
     section([](const Result& r) { return r.kind == Kind::Answer && r.group == L"Definition"; }, L"Definition", 1);
     section([](const Result& r) { return r.kind == Kind::Answer && r.group == L"Wikipedia"; }, L"Wikipedia", 1);
     section([](const Result& r) { return r.kind == Kind::Setting; }, L"Settings", focused ? 60 : 5);
     section([](const Result& r) { return r.kind == Kind::Command; }, L"Commands", focused ? 60 : 4);
     section([](const Result& r) { return r.kind == Kind::Url; }, L"Website", 1);
+    section([](const Result& r) { return r.kind == Kind::Clip; }, L"Clipboard", (int)Clip::kMaxEntries);
     if (!g_category) section([](const Result& r) { return r.kind == Kind::Web; }, L"Search the Web", 1);
     // Row positions inside the list (answer cards are taller than rows).
     g_itemY.clear();
@@ -2094,6 +2394,13 @@ static ID2D1Bitmap* IconFor(const Result& r) {
         RequestIconPath(r.key, r.target);
         return nullptr;
     }
+    if (r.kind == Kind::Window && !r.detail.empty()) {  // the program's icon
+        std::wstring key = L"exe:" + r.detail;
+        auto it = g_icons.find(key);
+        if (it != g_icons.end()) return it->second;
+        RequestIconPath(key, r.detail);
+        return nullptr;
+    }
     if (r.kind != Kind::App || r.app < 0 || r.app >= (int)g_apps.size()) return nullptr;
     const AppEntry& a = g_apps[r.app];
     auto it = g_icons.find(a.key);
@@ -2207,15 +2514,16 @@ static void DrawRow(int i, float y, bool selected) {
 
 // ---- Category buttons on the bar ----
 static const float kChipR = 15.f;
-static D2D1_ELLIPSE ChipCircle(int c) {  // c = 1..3, left to right
-    float cx = g_drawW - 14 - kChipR - (3 - c) * (2 * kChipR + 6);
+static int ChipCount() { return ClipOn() ? 4 : 3; }  // Apps, Files, Actions (+ Clipboard)
+static D2D1_ELLIPSE ChipCircle(int c) {  // c = 1..ChipCount(), left to right
+    float cx = g_drawW - 14 - kChipR - (ChipCount() - c) * (2 * kChipR + 6);
     return D2D1::Ellipse(D2D1::Point2F(cx, kInputH / 2), kChipR, kChipR);
 }
 // Category under a point in client pixels, or 0.
 static int ChipAt(int xPx, int yPx) {
     if (!g_cfg.chips) return 0;
     float x = xPx / g_scale - kMargin, y = yPx / g_scale - kMargin;
-    for (int c = 1; c <= 3; c++) {
+    for (int c = 1; c <= ChipCount(); c++) {
         D2D1_ELLIPSE e = ChipCircle(c);
         float dx = x - e.point.x, dy = y - e.point.y;
         if (dx * dx + dy * dy <= (kChipR + 2) * (kChipR + 2)) return c;
@@ -2426,12 +2734,12 @@ static void Render() {
     wchar_t mag[2] = {0xE721, 0};
     Text(mag, g_fmtMag, D2D1::RectF(16, 0, 48, kInputH), g_pal.sub);
     // Category buttons at the right end of the bar (Tahoe's Apps / Files / Actions).
-    for (int c = 1; c <= 3 && g_cfg.chips; c++) {
+    for (int c = 1; c <= ChipCount() && g_cfg.chips; c++) {
         D2D1_ELLIPSE e = ChipCircle(c);
         bool on = g_category == c;
         g_brush->SetColor(on ? g_accent : g_pal.field);
         g_rt->FillEllipse(e, g_brush);
-        static const wchar_t glyphs[] = {0, 0xE80A, 0xE8B7, 0xE945};
+        static const wchar_t glyphs[] = {0, 0xE80A, 0xE8B7, 0xE945, 0xE77F};
         wchar_t g[2] = {glyphs[c], 0};
         Text(g, g_fmtGlyphSm, D2D1::RectF(e.point.x - 14, e.point.y - 14, e.point.x + 14, e.point.y + 14),
              on ? g_pal.selText : g_pal.sub);
@@ -2446,7 +2754,7 @@ static void Render() {
         iw -= w + 8;
     }
     if (g_text.empty())
-        Text(g_category ? L"Search " + std::wstring(g_category == 1 ? L"applications" : g_category == 2 ? L"files" : L"actions")
+        Text(g_category ? L"Search " + std::wstring(g_category == 1 ? L"applications" : g_category == 2 ? L"files" : g_category == 3 ? L"actions" : L"clipboard")
                         : std::wstring(L"Search"),
              g_fmtInput, D2D1::RectF(ix, 0, ix + iw, kInputH), g_pal.faint);
     IDWriteTextLayout* lay = nullptr;
@@ -2615,6 +2923,190 @@ static void LoadRates(bool fetchIfStale) {
     }).detach();
 }
 
+struct ContentJob {
+    std::wstring sql;
+    std::shared_ptr<std::vector<Contents::Hit>> hits;
+};
+
+// ---- PDF text, read by Saerch itself (pdftext.h) ------------------------------------------------
+// The Windows Search index only has a PDF's text if the PDF filter installed on the PC could read
+// it, which often fails. So after each file scan a low-priority thread reads new or changed PDFs
+// into pdftext.bin, and searches inside files also look through that file.
+static std::mutex g_pdfLock;  // held while pdftext.bin is read or replaced
+static std::atomic<bool> g_pdfBuilding{false};
+static int g_pdfCount = -1;  // PDFs with text, after the last pass (-1 = not known yet)
+enum : UINT { WM_APP_PDFTEXT = WM_APP + 49 };
+static std::wstring PdfCachePath() { return DataDir() + L"\\pdftext.bin"; }
+
+static void StartPdfText() {
+    if (!g_cfg.files || !g_cfg.contents || !g_cfg.readPdfs || !g_fileIndex || g_pdfBuilding.exchange(true)) return;
+    struct Want {
+        std::wstring path;
+        ULONGLONG size, mtime;
+    };
+    auto want = std::make_shared<std::vector<Want>>();
+    const Files::Index& ix = *g_fileIndex;
+    for (auto& e : ix.entries) {
+        if (e.isDir || e.nameLen < 5 || e.size > (40ull << 20)) continue;
+        std::wstring_view low = ix.Lower(e);
+        if (low.substr(low.size() - 4) != L".pdf") continue;
+        std::wstring p = ix.Path(e);
+        if (!Contents::SkippedPath(p)) want->push_back({std::move(p), e.size, e.mtime});
+    }
+    std::thread([want] {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);  // low CPU and disk priority
+        const std::wstring file = PdfCachePath();
+        std::string old;
+        {
+            std::lock_guard<std::mutex> lock(g_pdfLock);
+            old = Pdf::ReadAll(file);
+        }
+        struct Prev {
+            ULONGLONG size, mtime;
+            std::string_view text;
+        };
+        std::unordered_map<std::string, Prev> prev;
+        Pdf::ForEach(old, [&](std::string_view path, ULONGLONG size, ULONGLONG mtime, std::string_view text) {
+            prev[std::string(path)] = {size, mtime, text};
+            return true;
+        });
+        std::vector<Pdf::Record> recs;
+        recs.reserve(want->size());
+        std::unordered_set<std::string> done;
+        int fresh = 0, withText = 0;
+        bool stopped = false;
+        auto save = [&](bool final) {
+            std::vector<Pdf::Record> all;
+            const std::vector<Pdf::Record>* out = &recs;
+            if (!final) {  // a checkpoint keeps what isn't re-checked yet
+                all = recs;
+                for (auto& kv : prev)
+                    if (!done.count(kv.first)) all.push_back({kv.first, kv.second.size, kv.second.mtime, std::string(kv.second.text)});
+                out = &all;
+            }
+            std::lock_guard<std::mutex> lock(g_pdfLock);
+            Pdf::WriteCache(file, *out);
+        };
+        for (auto& w : *want) {
+            if (!g_cfg.readPdfs) {  // turned off in Settings meanwhile
+                stopped = true;
+                break;
+            }
+            Pdf::Record r;
+            r.path = Pdf::Utf8(w.path);
+            r.size = w.size, r.mtime = w.mtime;
+            if (!done.insert(r.path).second) continue;
+            auto it = prev.find(r.path);
+            if (it != prev.end() && it->second.size == w.size && it->second.mtime == w.mtime) {
+                r.text = std::string(it->second.text);
+            } else {
+                r.text = Pdf::Utf8(Fold(Pdf::ExtractText(w.path)));
+                if (++fresh % 100 == 0) save(false);
+            }
+            withText += !r.text.empty();
+            recs.push_back(std::move(r));
+        }
+        if (!stopped && (fresh || recs.size() != prev.size())) save(true);
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+        PostMessageW(g_hwnd, WM_APP_PDFTEXT, stopped ? (WPARAM)-1 : (WPARAM)withText, fresh > 0 || recs.size() != prev.size());
+    }).detach();
+}
+
+// PDFs from pdftext.bin whose text has every word: those with the words side by side first, then
+// newest first. Runs on a worker thread.
+static std::vector<Contents::Hit> SearchPdfs(const Contents::Request& rq) {
+    std::vector<Contents::Hit> hits;
+    if (!g_cfg.readPdfs) return hits;
+    const std::wstring& k = rq.kind;
+    if (!(k.empty() || k == L"file" || k == L"pdf" || k == L"doc")) return hits;
+    if (!rq.ext.empty() && _wcsicmp(rq.ext.c_str(), L"pdf") != 0) return hits;
+    std::vector<std::wstring> clean;
+    for (auto& w : rq.words) {
+        std::wstring c = Contents::CleanWord(w);
+        if (!c.empty()) clean.push_back(c);
+    }
+    if (clean.empty()) return hits;
+    std::vector<std::pair<std::string, bool>> words;  // UTF-8 word, prefix match
+    for (size_t i = 0; i < clean.size(); i++) words.push_back({Pdf::Utf8(clean[i]), Contents::PrefixWord(i, clean.size(), clean[i])});
+    std::string phrase;
+    for (auto& w : words) phrase += (phrase.empty() ? "" : " ") + w.first;
+    std::vector<bool> together;  // per hit: the words appear as one phrase
+    std::string raw;
+    {
+        std::lock_guard<std::mutex> lock(g_pdfLock);
+        raw = Pdf::ReadAll(PdfCachePath());
+    }
+    Pdf::ForEach(raw, [&](std::string_view path, ULONGLONG, ULONGLONG mtime, std::string_view text) {
+        if (text.empty() || mtime < rq.after || mtime >= rq.before) return true;
+        for (auto& w : words)
+            if (!Pdf::HasWord(text, w.first, w.second)) return true;
+        std::wstring p = Pdf::Wide(path);
+        bool inScope = rq.scopes.empty();
+        for (auto& s : rq.scopes)
+            if (!s.empty() && p.size() > s.size() && _wcsnicmp(p.c_str(), s.c_str(), s.size()) == 0 &&
+                (p[s.size()] == L'\\' || s.back() == L'\\'))
+                inScope = true;
+        if (!inScope || Contents::SkippedPath(p) || GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+        Contents::Hit h;
+        h.path = p;
+        h.name = p.substr(p.find_last_of(L'\\') + 1);
+        h.mtime = mtime;
+        hits.push_back(std::move(h));
+        together.push_back(words.size() > 1 && Pdf::HasWord(text, phrase, words.back().second));
+        return true;
+    });
+    std::vector<size_t> order(hits.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (together[a] != together[b]) return (bool)together[a];
+        return hits[a].mtime > hits[b].mtime;
+    });
+    std::vector<Contents::Hit> sorted;
+    for (size_t i = 0; i < order.size() && i < (size_t)rq.top; i++) sorted.push_back(std::move(hits[order[i]]));
+    return sorted;
+}
+
+// Waits for a pause in typing, then asks the index (see TIMER_CONTENT).
+static void ScheduleContent() {
+    KillTimer(g_hwnd, TIMER_CONTENT);
+    std::wstring sql = ContentSql();
+    g_contentWanted = sql;
+    if (!sql.empty() && !g_contentCache.count(sql)) SetTimer(g_hwnd, TIMER_CONTENT, 300, nullptr);
+}
+
+static void FetchContent(const std::wstring& sql) {
+    if (sql.empty() || g_contentCache.count(sql)) return;
+    if (g_contentJobs > 2) {  // the index is slow right now; try again shortly
+        SetTimer(g_hwnd, TIMER_CONTENT, 300, nullptr);
+        return;
+    }
+    if (g_contentCache.size() > 64) g_contentCache.clear();
+    g_contentCache[sql] = nullptr;  // in flight
+    g_contentJobs++;
+    Contents::Request rq;
+    ContentRequest(rq, nullptr);  // the request sql was built from
+    std::thread([sql, rq] {
+        auto hits = std::make_shared<std::vector<Contents::Hit>>();
+        std::vector<Contents::Hit> index;
+        Contents::Query(sql, index);  // on failure (index off) the list stays empty
+        // PDFs Saerch read itself go first (the index may have no text for them), then the
+        // index's own ranking, without repeats.
+        std::vector<Contents::Hit> pdfs = SearchPdfs(rq);
+        auto add = [&](Contents::Hit& h) {
+            for (auto& m : *hits)
+                if (_wcsicmp(m.path.c_str(), h.path.c_str()) == 0) return;
+            hits->push_back(std::move(h));
+        };
+        for (size_t i = 0; i < pdfs.size() && i < 10; i++) add(pdfs[i]);
+        for (auto& h : index) add(h);
+        for (size_t i = 10; i < pdfs.size(); i++) add(pdfs[i]);
+        if (hits->size() > (size_t)rq.top) hits->resize(rq.top);
+        auto* job = new ContentJob{sql, hits};
+        g_contentJobs--;
+        if (!PostMessageW(g_hwnd, WM_APP_CONTENT, 0, (LPARAM)job)) delete job;
+    }).detach();
+}
+
 static void Refresh() {
     g_actOpen = false;
     g_actFilter.clear();
@@ -2624,6 +3116,7 @@ static void Refresh() {
     ResizeToFit();
     Invalidate();
     ScheduleAnswer();
+    ScheduleContent();
     PvSchedule();
 }
 
@@ -2673,7 +3166,51 @@ static void HideLauncher() {
     SaveLearn();
 }
 
+static void ClipPruneAndSave() {
+    g_clip.Prune(Clip::RetentionSecs(g_cfg.clipKeep), Clip::NowSec());
+    if (g_clip.Dirty()) g_clip.Save(ClipPath());
+}
+
+// Re-reads browser bookmarks on a worker thread when their files changed (checked at most every
+// 30 seconds, when the bar opens). The result arrives as WM_APP_BOOKMARKS.
+static void StartBookmarks(bool force) {
+    if (!g_cfg.bookmarks || (!force && NowSec() - g_bmCheckedAt < 30) || g_bmLoading.exchange(true)) return;
+    g_bmCheckedAt = NowSec();
+    std::wstring last = g_bmStamp;
+    std::thread([last] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        auto src = Bookmarks::FindSources();
+        std::wstring stamp = Bookmarks::Stamp(src);
+        BmLoad* load = nullptr;  // null = nothing changed
+        if (stamp != last) {
+            load = new BmLoad;
+            load->stamp = stamp;
+            for (auto& it : Bookmarks::Load(src)) {
+                BmEntry e;
+                e.title = MakeWordIndex(it.title);
+                e.host = Fold(Bookmarks::Host(it.url));
+                e.it = std::move(it);
+                load->items.push_back(std::move(e));
+            }
+        }
+        if (!PostMessageW(g_hwnd, WM_APP_BOOKMARKS, 0, (LPARAM)load)) delete load;
+    }).detach();
+}
+
+// Lists the open windows on a worker thread; the list arrives as WM_APP_WINDOWS.
+static void StartWindowList() {
+    if (!g_cfg.windows || g_winListing.exchange(true)) return;
+    std::thread([] {
+        auto* v = new std::vector<WinList::Win>(WinList::Enumerate(GetCurrentProcessId()));
+        if (!PostMessageW(g_hwnd, WM_APP_WINDOWS, 0, (LPARAM)v)) delete v;
+    }).detach();
+}
+
 static void ShowLauncher() {
+    {
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != g_hwnd) g_prevFg = fg;  // clipboard rows paste back into it
+    }
     if (IniChanged()) {
         UnregisterHotKey(g_hwnd, HOTKEY_ID);
         LoadConfig();
@@ -2768,6 +3305,10 @@ static void ShowLauncher() {
     // Quiet refresh if the index is old (new Store apps don't touch the Start menu folders).
     if (NowSec() - g_lastIndex > 300) StartIndex(g_hwnd);
     if (g_cfg.files && NowSec() - g_fileIndexAt > 900) StartFileIndex();
+    ClipPruneAndSave();
+    g_contentCache.clear();  // files change between opens; ask the index afresh
+    StartWindowList();
+    StartBookmarks(false);
 }
 
 static void RunCommand(const std::wstring& id) {
@@ -2867,6 +3408,8 @@ static void DoLaunch(LaunchJob* job) {
         case Kind::Web:
         case Kind::Url:
         case Kind::Answer:
+        case Kind::Bookmark:
+        case Kind::QuickKey:
             ShellExecuteW(nullptr, L"open", r.target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         case Kind::File: {
@@ -2883,8 +3426,15 @@ static void DoLaunch(LaunchJob* job) {
             }
             break;
         }
+        case Kind::Window: {
+            HWND h = (HWND)(ULONG_PTR)_wcstoui64(r.target.c_str(), nullptr, 10);
+            if (job->how == LaunchHow::Location) ShowInExplorer(r.detail);
+            else WinList::SwitchTo(h);
+            break;
+        }
         case Kind::Calc:
         case Kind::Action:
+        case Kind::Clip:
             break;
     }
     delete job;
@@ -2906,6 +3456,19 @@ static void Activate(int i, LaunchHow how) {
     if (r.kind == Kind::Action) {
         std::wstring cmd = r.target;
         if (DoActionCommand(cmd)) HideLauncher();
+        return;
+    }
+    if (r.kind == Kind::QuickKey && r.target.rfind(L"fill|", 0) == 0) {
+        DoActionCommand(r.target);  // puts "gh " in the bar, ready for the search words
+        return;
+    }
+    if (r.kind == Kind::Clip) {
+        // Put it back on the clipboard, then paste it into the window that was in front.
+        CopyToClipboard(g_hwnd, r.copyText);
+        HWND prev = g_prevFg;
+        HideLauncher();
+        if (how == LaunchHow::Open && prev && IsWindow(prev) && SetForegroundWindow(prev))
+            SetTimer(g_hwnd, TIMER_PASTE, 90, nullptr);
         return;
     }
     if (r.destructive && g_confirm != i) {
@@ -2978,6 +3541,26 @@ static std::vector<Action> BuildActions(const Result& r) {
             a.push_back({ActId::CopyUrl, L"Copy link", {}, 0xE71B});
             a.push_back({ActId::CopyName, L"Copy text", {L"Ctrl", L"C"}, 0xE8C8});
             break;
+        case Kind::QuickKey:
+            a.push_back({ActId::Open, L"Open", {L"↵"}, 0xE765});
+            if (r.target.rfind(L"fill|", 0) != 0) a.push_back({ActId::CopyUrl, L"Copy link", {}, 0xE71B});
+            break;
+        case Kind::Bookmark:
+            a.push_back({ActId::Open, L"Open in browser", {L"↵"}, 0xE774});
+            a.push_back({ActId::CopyUrl, L"Copy link", {L"Ctrl", L"C"}, 0xE71B});
+            a.push_back({ActId::CopyName, L"Copy title", {}, 0xE8C8});
+            break;
+        case Kind::Window:
+            a.push_back({ActId::Open, L"Switch to window", {L"↵"}, 0xE737});
+            a.push_back({ActId::CloseWindow, L"Close window", {}, 0xE711, true});
+            if (!r.detail.empty()) a.push_back({ActId::Location, L"Show program in File Explorer", {L"Ctrl", L"↵"}, 0xEC50});
+            a.push_back({ActId::CopyName, L"Copy title", {}, 0xE8C8});
+            break;
+        case Kind::Clip:
+            a.push_back({ActId::Open, L"Paste", {L"↵"}, 0xE77F});
+            a.push_back({ActId::CopyName, L"Copy", {L"Ctrl", L"C"}, 0xE8C8});
+            a.push_back({ActId::ClipDelete, L"Remove from history", {}, 0xE74D, true});
+            break;
     }
     return a;
 }
@@ -3036,10 +3619,27 @@ static void RunAction(int shownIndex) {
             break;
         case ActId::CopyName:
             CopyToClipboard(g_hwnd, r.kind == Kind::Calc ? r.subtitle
-                                    : (r.kind == Kind::Web || r.kind == Kind::Answer) ? r.copyText
-                                                                                       : r.title);
+                                    : (r.kind == Kind::Web || r.kind == Kind::Answer || r.kind == Kind::Clip) ? r.copyText
+                                                                                                               : r.title);
             Toast(L"Copied");
             break;
+        case ActId::CloseWindow: {
+            HWND h = (HWND)(ULONG_PTR)_wcstoui64(r.target.c_str(), nullptr, 10);
+            if (IsWindow(h)) PostMessageW(h, WM_CLOSE, 0, 0);  // the app may still ask to save
+            g_windows.erase(std::remove_if(g_windows.begin(), g_windows.end(), [h](const OpenWin& w) { return w.w.hwnd == h; }),
+                            g_windows.end());
+            RefreshKeep();
+            Toast(L"Asked the window to close");
+            break;
+        }
+        case ActId::ClipDelete: {
+            std::wstring text = r.copyText;
+            g_clip.Remove(text);
+            g_clip.Save(ClipPath());
+            RefreshKeep();
+            Toast(L"Removed from clipboard history");
+            break;
+        }
         case ActId::CopyUrl:
             CopyToClipboard(g_hwnd, r.target);
             Toast(L"Copied link");
@@ -3226,8 +3826,14 @@ static bool OnKey(WPARAM vk) {
             }
             return true;
         case VK_TAB:
+            if (n && g_results[g_sel].kind == Kind::QuickKey) {  // "gh" + Tab -> "gh "
+                g_text = g_results[g_sel].key.substr(3) + L" ";
+                g_caret = g_anchor = (int)g_text.size();
+                Refresh();
+                return true;
+            }
             // Autocomplete with the selected result's name.
-            if (n && g_results[g_sel].kind != Kind::Web && g_results[g_sel].kind != Kind::Calc) {
+            if (n && g_results[g_sel].kind != Kind::Web && g_results[g_sel].kind != Kind::Calc && g_results[g_sel].kind != Kind::Clip) {
                 g_text = g_results[g_sel].title;
                 g_caret = g_anchor = (int)g_text.size();
                 Refresh();
@@ -3315,8 +3921,9 @@ static bool OnKey(WPARAM vk) {
             }
             return true;
         }
-        if (vk >= '1' && vk <= '4') {  // categories, like Cmd+1-4 in Tahoe's Spotlight
-            SetCategory((int)(vk - '1'));
+        if (vk >= '1' && vk <= '5') {  // categories, like Cmd+1-4 in Tahoe's Spotlight (5 = Clipboard)
+            if (vk == '5' && !ClipOn()) Toast(L"Clipboard history is off (Settings → Search)");
+            else SetCategory((int)(vk - '1'));
             return true;
         }
         if (vk == 'Y') {
@@ -3905,8 +4512,44 @@ static bool DoActionCommand(const std::wstring& cmd) {
 }
 
 // An empty bar with a category selected lists that category (Ctrl+2/3/4).
+// Clipboard history rows, newest first; `query` keeps only entries containing every word.
+static void CollectClips(const std::wstring& query) {
+    if (!ClipOn()) return;
+    std::vector<std::wstring> words = SplitSpaces(Fold(Trim(query)));
+    long long now = Clip::NowSec();
+    for (auto& e : g_clip.Items()) {
+        if (!words.empty()) {
+            if (e.folded.empty()) e.folded = Fold(e.text);
+            bool all = true;
+            for (auto& w : words)
+                if (e.folded.find(w) == std::wstring::npos) all = false;
+            if (!all) continue;
+        }
+        Result r;
+        r.kind = Kind::Clip;
+        r.glyph = 0xE77F;
+        r.title = Clip::OneLine(e.text);
+        r.subtitle = Clip::Ago(e.at, now);
+        size_t lines = std::count(e.text.begin(), e.text.end(), L'\n');
+        if (lines) r.subtitle += L"  ·  " + std::to_wstring(lines + 1) + L" lines";
+        r.target = e.text;
+        r.copyText = e.text;
+        if (!words.empty()) {  // highlight the first match of each word in the visible line
+            std::wstring low = Fold(r.title);
+            if (low.size() == r.title.size())
+                for (auto& w : words) {
+                    size_t at = low.find(w);
+                    for (size_t k = 0; at != std::wstring::npos && k < w.size(); k++) r.hl.push_back((int)(at + k));
+                }
+        }
+        g_results.push_back(std::move(r));
+    }
+}
+
 static void CollectBrowse() {
-    if (g_category == 1) {
+    if (g_category == 4) {
+        CollectClips(L"");
+    } else if (g_category == 1) {
         std::vector<int> idx(g_apps.size());
         for (int i = 0; i < (int)idx.size(); i++) idx[i] = i;
         std::sort(idx.begin(), idx.end(), [](int a, int b) { return _wcsicmp(g_apps[a].name.c_str(), g_apps[b].name.c_str()) < 0; });
@@ -4577,7 +5220,7 @@ enum SetId { S_NONE, S_NAV, S_HOTKEY, S_STARTUP, S_KEEP, S_MONITOR, S_THEME, S_A
              S_WIDTH, S_ROWS_DOWN, S_ROWS_UP, S_POSITION, S_CHIPS, S_PATHS, S_ENGINE, S_CALC, S_CLOCK, S_SETPAGES,
              S_COMMANDS, S_WEBROW, S_ONLINE, S_LEARN, S_LEARN_RESET, S_FILES, S_FOLDER_ADD, S_FOLDER_CLEAR,
              S_EVERYTHING, S_EV_GET, S_EV_SCOPE, S_EV_HIDE, S_RESCAN, S_NOTES, S_DATA, S_UPDATE, S_UPDATE_GET,
-             S_GITHUB, S_RESET_ALL };
+             S_GITHUB, S_RESET_ALL, S_CLIP_KEEP, S_CLIP_CLEAR, S_WINDOWS, S_BOOKMARKS, S_CONTENTS, S_QK_EDIT, S_READ_PDFS };
 struct SetHit {
     D2D1_RECT_F r;
     SetId id;
@@ -4906,7 +5549,7 @@ static void SetPaint() {
         head(L"Tips");
         {
             const wchar_t* tips =
-                L"Type ` on an empty bar to search files only.   Ctrl+1 / 2 / 3 / 4 pick a category.\n"
+                L"Type ` on an empty bar to search files only.   Ctrl+1 / 2 / 3 / 4 / 5 pick a category.\n"
                 L"Ctrl+K shows actions for the selected result.   Hold Alt to see file paths.\n"
                 L"→ at the end of the text previews the selected file.   Ctrl+Y opens Quick Look.";
             D2D1_RECT_F r = D2D1::RectF(x0, y, x1, y + 84);
@@ -4993,6 +5636,10 @@ static void SetPaint() {
         row(0xE823, L"World clock and dates", L"time in tokyo, days until christmas", toggle(S_CLOCK, g_cfg.clock));
         row(0xE713, L"Windows Settings pages", L"Bluetooth, Display, Wi-Fi…", toggle(S_SETPAGES, g_cfg.settingsPages));
         row(0xE7E8, L"Commands", L"Lock, sleep, restart, empty Recycle Bin…", toggle(S_COMMANDS, g_cfg.commands));
+        row(0xE737, L"Open windows", L"Type a window's title or program to switch to it", toggle(S_WINDOWS, g_cfg.windows));
+        row(0xE734, L"Browser bookmarks", g_bookmarks.empty() ? L"Chrome, Edge and Brave bookmarks on this PC"
+                                                              : std::to_wstring(g_bookmarks.size()) + L" bookmarks from Chrome, Edge and Brave",
+            toggle(S_BOOKMARKS, g_cfg.bookmarks));
         row(0xE721, L"Search the web row", L"The last row, which searches the web for your text", toggle(S_WEBROW, g_cfg.webRow));
         row(0xE82D, L"Online answers", L"Definitions, Wikipedia and exchange rates (sends the word you type)",
             toggle(S_ONLINE, g_cfg.onlineAnswers));
@@ -5001,6 +5648,24 @@ static void SetPaint() {
         {
             auto reset = button(S_LEARN_RESET, L"Reset", 20);
             row(0xE894, L"Forget what I've opened", L"Clears the learned ranking", reset.second);
+        }
+        head(L"Quick Keys");
+        {
+            std::wstring list;
+            for (auto& k : g_cfg.quickKeys) list += (list.empty() ? L"" : L",  ") + k.key;
+            auto edit = button(S_QK_EDIT, L"Edit…", 20);
+            row(0xE765, L"Quick Keys", list.empty() ? L"None yet. Add keyword=link lines under [QuickKeys] in settings.ini"
+                                                    : L"Type a keyword, a space and your text: " + list,
+                edit.second);
+        }
+        head(L"Clipboard");
+        row(0xE77F, L"Clipboard history", L"Ctrl+5 lists what you copied. Password managers' copies are skipped",
+            segmented(S_CLIP_KEEP, {L"Off", L"30 min", L"8 hours", L"7 days"}, g_cfg.clipKeep), 420);
+        {
+            auto clear = button(S_CLIP_CLEAR, L"Clear", 20);
+            row(0xE74D, L"Clear clipboard history",
+                std::to_wstring(g_clip.Items().size()) + (g_clip.Items().size() == 1 ? L" item" : L" items") + L", stored in clipboard.tsv",
+                clear.second);
         }
     } else if (g_setPage == 3) {  // ---- Files ----
         row(0xE8B7, L"Search files and folders", L"Desktop, Documents, Downloads, Pictures, Music, Videos, OneDrive",
@@ -5014,6 +5679,23 @@ static void SetPaint() {
                 add.second(r);
                 if (!g_cfg.extraFolders.empty()) clear.second(r);
             });
+        }
+        head(L"Inside files");
+        {
+            static double checkedAt = -1e9;
+            static bool running = false;
+            if (NowSec() - checkedAt > 5) running = Contents::ServiceRunning(), checkedAt = NowSec();
+            row(0xE8A5, L"Search inside files",
+                running ? L"Finds documents by the words in them, using the Windows Search index. Try content:word"
+                        : L"Windows Search is turned off on this PC, so this finds nothing",
+                toggle(S_CONTENTS, g_cfg.contents));
+            if (g_cfg.contents)
+                row(0xEA90, L"Read PDFs",
+                    !g_cfg.readPdfs     ? L"Off: PDFs are found only if Windows Search could read them"
+                    : g_pdfBuilding     ? L"Reading your PDFs in the background…"
+                    : g_pdfCount >= 0   ? std::to_wstring(g_pdfCount) + L" PDFs with text, stored in pdftext.bin. Scanned PDFs have no text to read"
+                                        : L"Saerch reads PDF text itself, so PDFs are found even when Windows couldn't read them",
+                    toggle(S_READ_PDFS, g_cfg.readPdfs));
         }
         head(L"Everything");
         {
@@ -5202,8 +5884,26 @@ static void SetClick(float x, float y) {
         case S_SETPAGES: flip(L"SettingsPages", g_cfg.settingsPages); break;
         case S_COMMANDS: flip(L"Commands", g_cfg.commands); break;
         case S_WEBROW: flip(L"WebRow", g_cfg.webRow); break;
+        case S_WINDOWS: flip(L"OpenWindows", g_cfg.windows); break;
+        case S_BOOKMARKS:
+            flip(L"Bookmarks", g_cfg.bookmarks);
+            if (g_cfg.bookmarks) StartBookmarks(true);
+            else g_bookmarks.clear(), g_bmStamp.clear();
+            break;
         case S_ONLINE: flip(L"OnlineAnswers", g_cfg.onlineAnswers); break;
         case S_LEARN: flip(L"Learn", g_cfg.learn); break;
+        case S_CLIP_KEEP: {
+            static const wchar_t* keep[] = {L"Off", L"30min", L"8h", L"7days"};
+            SetIni(L"ClipboardHistory", keep[std::clamp(h.value, 0, 3)]);
+            ClipPruneAndSave();  // Off empties it and deletes the file
+            break;
+        }
+        case S_CLIP_CLEAR:
+            if (MessageBoxW(g_setHwnd, L"Clear your clipboard history?", L"Saerch", MB_OKCANCEL | MB_ICONQUESTION) == IDOK) {
+                g_clip.Clear();
+                g_clip.Save(ClipPath());
+            }
+            break;
         case S_LEARN_RESET:
             if (MessageBoxW(g_setHwnd, L"Forget which results you've opened? The ranking starts fresh.", L"Saerch",
                             MB_OKCANCEL | MB_ICONQUESTION) == IDOK)
@@ -5219,6 +5919,22 @@ static void SetClick(float x, float y) {
             StartFileIndex();
             break;
         case S_EVERYTHING: flip(L"UseEverything", g_cfg.everything); break;
+        case S_CONTENTS:
+            flip(L"SearchContents", g_cfg.contents);
+            if (g_cfg.contents) StartPdfText();
+            break;
+        case S_READ_PDFS:
+            flip(L"ReadPdfs", g_cfg.readPdfs);
+            if (g_cfg.readPdfs) {
+                StartPdfText();
+            } else {  // forget what was read
+                std::lock_guard<std::mutex> lock(g_pdfLock);
+                DeleteFileW(PdfCachePath().c_str());
+                g_pdfCount = -1;
+            }
+            g_contentCache.clear();
+            break;
+        case S_QK_EDIT: ShellExecuteW(nullptr, L"open", g_iniPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
         case S_EV_GET:
             GetEverything();
             SetTimer(g_setHwnd, 1, 2000, nullptr);  // repaint the status once it has started
@@ -5683,12 +6399,55 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == TIMER_FILES) {
                 KillTimer(hwnd, TIMER_FILES);
                 StartFileIndex();
+                StartBookmarks(true);
             } else if (wp == TIMER_ANSWER) {
                 KillTimer(hwnd, TIMER_ANSWER);
                 if (g_visible && AnswerKey(g_text) == g_answerWanted) FetchAnswer(g_answerWanted);
             } else if (wp == TIMER_REINDEX) {
                 KillTimer(hwnd, TIMER_REINDEX);
                 StartIndex(hwnd);
+            } else if (wp == TIMER_CONTENT) {
+                KillTimer(hwnd, TIMER_CONTENT);
+                if (g_visible && ContentSql() == g_contentWanted) FetchContent(g_contentWanted);
+            } else if (wp == TIMER_CLIP) {
+                // Read the new copy. Another app may still hold the clipboard; try again shortly.
+                static int tries = 0;
+                std::wstring text;
+                bool skip = false;
+                if (!Clip::ReadForHistory(hwnd, text, skip)) {
+                    if (++tries < 5) return 0;  // the timer fires again
+                    skip = true;
+                }
+                tries = 0;
+                KillTimer(hwnd, TIMER_CLIP);
+                if (!skip && ClipOn()) {
+                    long long now = Clip::NowSec();
+                    g_clip.Add(text, now);
+                    g_clip.Prune(Clip::RetentionSecs(g_cfg.clipKeep), now);
+                    g_clip.Save(ClipPath());
+                    if (g_visible && (g_category == 4 || Fold(Trim(g_text)).rfind(L"clip:", 0) == 0)) RefreshKeep();
+                }
+            } else if (wp == TIMER_PASTE) {
+                KillTimer(hwnd, TIMER_PASTE);
+                // Ctrl+V into the window the bar was opened over. Keys still held (Ctrl, Alt) are
+                // released first so they don't turn the paste into another shortcut.
+                if (!g_visible && GetForegroundWindow() == g_prevFg) {
+                    std::vector<INPUT> in;
+                    auto key = [&](WORD vk, bool up) {
+                        INPUT i = {};
+                        i.type = INPUT_KEYBOARD;
+                        i.ki.wVk = vk;
+                        i.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+                        in.push_back(i);
+                    };
+                    for (WORD vk : {(WORD)VK_MENU, (WORD)VK_SHIFT, (WORD)VK_LWIN})
+                        if (GetAsyncKeyState(vk) < 0) key(vk, true);
+                    key(VK_CONTROL, false);
+                    key('V', false);
+                    key('V', true);
+                    key(VK_CONTROL, true);
+                    SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
+                }
             }
             return 0;
         case WM_APP_INDEXED: {
@@ -5722,6 +6481,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_FOLDERCHANGED:
             SetTimer(hwnd, TIMER_REINDEX, 4000, nullptr);  // restarts the debounce
             return 0;
+        case WM_CLIPBOARDUPDATE:
+            // Apps often write the clipboard in several steps; read it once they're done.
+            if (ClipOn()) SetTimer(hwnd, TIMER_CLIP, 80, nullptr);
+            return 0;
         case WM_APP_LAUNCH:
             DoLaunch((LaunchJob*)lp);
             return 0;
@@ -5737,6 +6500,43 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (current) RefreshKeep();
             return 0;
         }
+        case WM_APP_WINDOWS: {
+            auto* v = (std::vector<WinList::Win>*)lp;
+            g_winListing = false;
+            g_windows.clear();
+            for (auto& w : *v) g_windows.push_back({w, MakeWordIndex(w.title), MakeWordIndex(w.app)});
+            delete v;
+            if (!Trim(g_text).empty()) RefreshKeep();
+            return 0;
+        }
+        case WM_APP_CONTENT: {
+            auto* job = (ContentJob*)lp;
+            g_contentCache[job->sql] = job->hits;
+            bool current = g_visible && ContentSql() == job->sql;
+            delete job;
+            if (current) RefreshKeep();
+            return 0;
+        }
+        case WM_APP_PDFTEXT:
+            g_pdfBuilding = false;
+            g_pdfCount = (int)wp;
+            if (lp) {  // new text: searches may find more now
+                g_contentCache.clear();
+                if (g_visible) ScheduleContent();
+            }
+            if (g_setHwnd) InvalidateRect(g_setHwnd, nullptr, FALSE);
+            return 0;
+        case WM_APP_BOOKMARKS: {
+            auto* load = (BmLoad*)lp;
+            g_bmLoading = false;
+            if (load) {
+                g_bookmarks = std::move(load->items);
+                g_bmStamp = load->stamp;
+                delete load;
+                RefreshKeep();
+            }
+            return 0;
+        }
         case WM_APP_PVIMAGE:
             PvOnImage((PvImage*)lp, wp == 1);
             return 0;
@@ -5745,6 +6545,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_fileBuilding = false;
             g_fileIndexAt = NowSec();
             RefreshKeep();
+            StartPdfText();
             return 0;
         }
         case WM_COPYDATA: {  // Everything's reply to a file search
@@ -5798,6 +6599,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             SaveLearn();
+            RemoveClipboardFormatListener(hwnd);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             PostQuitMessage(0);
             return 0;
@@ -5905,6 +6707,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         }
     }
     LoadAlarms();                                  // reminders saved from last time; missed ones fire now
+    g_clip.Load(ClipPath());                       // clipboard history, minus what has expired
+    ClipPruneAndSave();
+    AddClipboardFormatListener(g_hwnd);
     {  // temporary preview copies left over from a previous run
         WIN32_FIND_DATAW fd;
         std::wstring dir = PvTempDir();
