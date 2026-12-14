@@ -141,6 +141,10 @@ On Windows, install the compiler once with `winget install BrechtSanders.WinLibs
 
 To make the installer, also install Inno Setup (`winget install JRSoftware.InnoSetup`) and run `.\make-installer.ps1`. It builds `build\installer\Saerch-Setup.exe` and the portable `build\Saerch.zip`. `.\make-icons.ps1` previews the icons; `-Apply` writes them to `src\`.
 
+## Thanks
+
+- [@CrizJo](https://github.com/CrizJo): clipboard history, the open-window switcher, browser bookmarks, search inside files and PDFs, and Quick Keys.
+
 ## Licence
 
 MIT (see `LICENSE`). The calculator engine and the list of Windows Settings pages are adapted from the "Spotlight Launcher" Windhawk mod by David Ravelo (MIT license).
